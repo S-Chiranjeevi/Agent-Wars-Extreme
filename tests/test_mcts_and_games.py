@@ -11,6 +11,27 @@ from agentwars.games.connect_k import ConnectKState
 from agentwars.games.othello import OthelloState
 
 
+def test_mcts_rollout_prefers_an_immediate_connect_k_win():
+    state = ConnectKState(
+        rows=4,
+        cols=4,
+        win_k=3,
+        board=(
+            0, 0, 0, 0,
+            0, 0, 0, 0,
+            0, 0, 0, 0,
+            1, 1, 0, 0,
+        ),
+        heights=(1, 1, 0, 0),
+        player=1,
+        moves_played=2,
+        last_move=(3, 1),
+    )
+    mcts = MCTSAgent(seed=7)
+
+    assert mcts._simulate(state, root_player=1) == 1
+
+
 def test_mcts_beats_random_on_othello_6x6():
     mcts = MCTSAgent(seed=7)
     rnd = RandomAgent(seed=13)
