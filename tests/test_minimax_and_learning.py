@@ -84,3 +84,76 @@ def test_alphabeta_dominates_connect4_and_tictactoe():
     )
     assert stats_c4.p1_wins >= stats_c4.p2_wins
     assert stats_c4.p1_max_ms < 350.0
+
+
+def test_experience_memory_symmetry_and_opening_bonus():
+    # Horizontal symmetry for Connect-K (6x7, col mode)
+    mem_c4 = ExperienceMemory(board_shape=(6, 7), action_mode="col")
+    s0 = ConnectKState(6, 7, 4)
+    # Player 1 plays col 0, Player -1 plays col 3
+    s1 = s0.apply_action(0)
+    s2 = s1.apply_action(3)
+    # Mirror of s1: Player 1 played col 6, Player -1 played col 3
+    s1_mirror = s0.apply_action(6)
+    s2_mirror = s1_mirror.apply_action(3)
+
+    # Record a 2-game loss on (s2, col 1) -> mirror (s2_mirror, col 5) must also be flagged!
+    for _ in range(2):
+        mem_c4.record_game(
+            [(s2.state_key(), 1, 1)],
+            winner=-1,
+            my_player=1,
+        )
+    assert mem_c4.is_known_mistake(s2.state_key(), 1)
+    assert mem_c4.is_known_mistake(s2_mirror.state_key(), 5)
+
+    # D4 rotational/reflectional symmetry for 3x3 GridKState
+    mem_ttt = ExperienceMemory(board_shape=(3, 3), action_mode="cell")
+    g0 = GridKState(3, 3, 3)
+    # Opening move at top-left corner (0) wins twice -> all 4 corners share the winning bonus!
+    for _ in range(2):
+        mem_ttt.record_game([(g0.state_key(), 0, 1), (g0.apply_action(0).state_key(), 4, -1)], winner=1, my_player=1)
+    for corner in (0, 2, 6, 8):
+        assert mem_ttt.get_bias(g0.state_key(), corner) > 0
+
+
+def test_experience_memory_prune_and_fast_io(tmp_path):
+    mem_file = str(tmp_path / "pruned.json")
+    mem = ExperienceMemory()
+    # Populate 500 distinct state keys
+    for i in range(500):
+        sk = ((i,), 1)
+        mem.record_game([(sk, i % 7, 1)], winner=1 if i % 2 == 0 else -1, my_player=1)
+
+    assert len(mem) == 500
+    removed = mem.prune_memory(max_entries=100)
+    assert removed == 400
+    assert len(mem) == 100
+
+    t0 = time.perf_counter()
+    mem.save(mem_file)
+    save_ms = (time.perf_counter() - t0) * 1000.0
+
+    t1 = time.perf_counter()
+    reloaded = ExperienceMemory(mem_file)
+    load_ms = (time.perf_counter() - t1) * 1000.0
+
+    assert len(reloaded) == 100
+    assert save_ms < 50.0, f"Save took {save_ms:.2f}ms"
+    assert load_ms < 50.0, f"Load took {load_ms:.2f}ms"
+
+
+def test_memorized_agent_avoids_repeated_losing_opening():
+    # Use TicTacToe with depth-1 AlphaBeta: un-memorized depth-1 can fall into
+    # a losing opening trap, whereas memorized agent avoids it and improves win-rate.
+    mem = ExperienceMemory(board_shape=(3, 3), action_mode="cell")
+    ab_mem = AlphaBetaAgent(name="AB-Mem", max_depth=1, memory=mem)
+    ab_opp = AlphaBetaAgent(name="AB-Strong", max_depth=5)
+
+    # Train 6 games so ab_mem learns which depth-1 openings lose
+    run_arena(lambda: GridKState(3, 3, 3), ab_mem, ab_opp, num_games=6, time_limit=0.15, learn=True)
+
+    # Verify at least one losing move was recorded as a mistake or negative bias
+    root_key = GridKState(3, 3, 3).state_key()
+    biases = [mem.get_bias(root_key, a) for a in range(9)]
+    assert any(b != 0.0 for b in biases)

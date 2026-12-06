@@ -79,6 +79,12 @@ class AlphaBetaAgent(BaseAgent):
             a for a in ordered if not self.memory.is_known_mistake(root_key, a)
         ]
         search_actions = safe_actions if safe_actions else ordered
+        # Prioritize proven winning opening moves from ExperienceMemory
+        search_actions = sorted(
+            search_actions,
+            key=lambda a: self.memory.get_bias(root_key, a),
+            reverse=True,
+        )
 
         best_action = search_actions[0]
         best_score = -math.inf
