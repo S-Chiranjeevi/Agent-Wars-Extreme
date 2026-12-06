@@ -170,9 +170,14 @@ class AlphaBetaAgent(BaseAgent):
                 if self._history[k] == 0:
                     del self._history[k]
 
-        # 4. Iterative deepening (skip tight aspiration on shallow depths <= 4)
+        # 4. Iterative deepening with endgame solver extension & half-budget guard
+        effective_max_depth = (
+            max(self.max_depth, 24)
+            if (self.max_depth >= 6 and len(search_actions) <= 6)
+            else self.max_depth
+        )
         previous_score: Optional[float] = None
-        for depth in range(1, self.max_depth + 1):
+        for depth in range(1, effective_max_depth + 1):
             if time.perf_counter() >= self._deadline:
                 break
             try:
@@ -201,8 +206,10 @@ class AlphaBetaAgent(BaseAgent):
                     search_actions = [best_action] + [
                         a for a in search_actions if a != best_action
                     ]
-                # Stop early if a forced win is found
+                # Stop early if a forced win is found or budget > 60% consumed on non-endgames
                 if best_score >= WIN_SCORE - 1000:
+                    break
+                if depth >= 4 and len(search_actions) > 6 and (time.perf_counter() - start) > budget * 0.60:
                     break
             except _SearchTimeout:
                 break
