@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 
@@ -10,7 +11,15 @@ import pytest
 from agentwars.core.base import BaseAgent
 from agentwars.games.connect_k import ConnectKState
 from agentwars.sdk_adapter import CompetitionRunner
-from scripts.run_live import get_required_config, load_env_file, run_dry_run
+from scripts.replay_losses import ingest_match_log
+from scripts.run_live import (
+    TRAINED_BOOK_PATH,
+    build_runner,
+    get_required_config,
+    load_env_file,
+    run_dry_run,
+    run_mock_server,
+)
 
 
 def _parse_connect4(raw):
@@ -106,3 +115,113 @@ def test_env_loading_and_dry_run(tmp_path, monkeypatch):
 
     move = run_dry_run(time_limit=0.1)
     assert move in [0, 1, 2, 3, 4, 5, 6]
+
+
+def test_competition_runner_jsonl_logging_and_replay_compatibility(tmp_path):
+    mem_path = str(tmp_path / "live.json")
+    log_dir = tmp_path / "match_logs"
+    runner = CompetitionRunner(
+        parser=lambda raw: _parse_connect4(raw),
+        memory_path=mem_path,
+        time_limit=0.2,
+        match_log_dir=log_dir,
+    )
+    try:
+        runner.reset_match(my_player=1)
+        raw_state = {
+            "rows": 3,
+            "cols": 3,
+            "win_k": 3,
+            "board": [0] * 9,
+            "heights": [0, 0, 0, 0, 0, 0, 0],
+            "player": 1,
+        }
+        # Use LiveGameState-compatible raw_state for replay_losses.py
+        from agentwars.games.live_game import parse_raw_state
+
+        runner.parser = parse_raw_state
+        move = runner.play(raw_state, valid_actions=[0, 1, 2, 3, 4])
+        assert move in [0, 1, 2, 3, 4]
+        runner.finish_match(winner=-1)
+
+        log_path = runner.last_match_log_path
+        assert log_path is not None and log_path.exists()
+        assert log_path.suffix == ".jsonl"
+
+        record = json.loads(log_path.read_text(encoding="utf-8").strip())
+        assert record["winner"] == -1
+        assert len(record["turns"]) == 1
+        turn = record["turns"][0]
+        assert turn["raw_state"] == raw_state
+        assert turn["valid_actions"] == [0, 1, 2, 3, 4]
+        assert turn["action"] == move
+        assert isinstance(turn["elapsed_ms"], float)
+        assert turn["winner"] == -1
+
+        # Verify scripts/replay_losses.py can ingest the generated JSONL directly
+        replayed_mem = str(tmp_path / "replayed.json")
+        assert ingest_match_log(log_path, memory_path=replayed_mem) == 1
+    finally:
+        runner.close()
+
+
+class _RecordingBudgetAgent(BaseAgent):
+    name = "RecordingBudgetAgent"
+
+    def __init__(self) -> None:
+        self.calls: list[float] = []
+
+    def choose_action(self, state, valid_actions=None, time_limit=3.5):
+        self.calls.append(time_limit)
+        return valid_actions[0]
+
+
+def test_adaptive_turn_budgeting(tmp_path):
+    agent = _RecordingBudgetAgent()
+    runner = CompetitionRunner(
+        parser=_parse_connect4,
+        agent=agent,
+        memory_path=str(tmp_path / "mem.json"),
+        time_limit=1.0,
+        hard_timeout_slack=0.1,
+        match_log_dir=tmp_path / "logs",
+    )
+    try:
+        raw_state = {"board": [0] * 42, "heights": [0] * 7, "player": 1}
+        # Forced single move -> instant return without calling choose_action
+        t0 = time.perf_counter()
+        assert runner.play(raw_state, valid_actions=[3]) == 3
+        assert (time.perf_counter() - t0) < 0.05
+        assert agent.calls == []
+
+        # 2 valid actions -> reduced budget (0.4 * 1.0 = 0.4s)
+        runner.play(raw_state, valid_actions=[2, 4])
+        assert agent.calls[-1] == pytest.approx(0.4)
+
+        # >4 valid actions -> full budget (1.0s)
+        runner.play(raw_state, valid_actions=[0, 1, 2, 3, 4, 5])
+        assert agent.calls[-1] == pytest.approx(1.0)
+    finally:
+        runner.close()
+
+
+def test_build_runner_loads_trained_book_and_mock_server(tmp_path):
+    mem_path = str(tmp_path / "fresh_live.json")
+    runner = build_runner(
+        time_limit=0.15,
+        memory_path=mem_path,
+        match_log_dir=tmp_path / "logs",
+    )
+    try:
+        if TRAINED_BOOK_PATH.exists():
+            assert len(runner.memory) > 0
+    finally:
+        runner.close()
+
+    summary = run_mock_server(
+        time_limit=0.1,
+        memory_path=str(tmp_path / "mock_mem.json"),
+        match_log_dir=tmp_path / "mock_logs",
+    )
+    assert summary["turns"] > 0
+    assert summary["match_log"] is not None

@@ -8,9 +8,12 @@ Tomorrow when the SDK is revealed:
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import logging
 import threading
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Hashable, Optional
 
 from agentwars.core.base import BaseAgent, GameState
@@ -31,6 +34,7 @@ class CompetitionRunner:
         time_limit: float = 3.4,
         hard_timeout_slack: float = 0.25,
         my_player: int = 1,
+        match_log_dir: Optional[str | Path] = "data/match_logs",
     ) -> None:
         self.parser = parser
         self.memory = ExperienceMemory(memory_path)
@@ -38,7 +42,10 @@ class CompetitionRunner:
         self.time_limit = time_limit
         self.hard_timeout_slack = hard_timeout_slack
         self.my_player = my_player
+        self.match_log_dir = Path(match_log_dir) if match_log_dir is not None else None
+        self.last_match_log_path: Optional[Path] = None
         self._history: list[tuple[Hashable, Any, int]] = []
+        self._turn_logs: list[dict[str, Any]] = []
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="agentwars-play"
         )
@@ -47,13 +54,46 @@ class CompetitionRunner:
     def reset_match(self, my_player: int = 1) -> None:
         self.my_player = my_player
         self._history = []
+        self._turn_logs = []
         logger.info("Match reset | my_player=%s", my_player)
 
-    def _decide(self, raw_state: Any, valid_actions: list[Any]) -> tuple[Any, Optional[Hashable], int]:
+    def _compute_turn_budget(self, valid_actions: list[Any]) -> float:
+        """Allocate adaptive per-turn search budget based on branching factor."""
+        n_actions = len(valid_actions)
+        if n_actions <= 1:
+            return 0.0
+        if n_actions == 2:
+            return min(self.time_limit, max(0.05, self.time_limit * 0.4))
+        if n_actions <= 4:
+            return min(self.time_limit, max(0.05, self.time_limit * 0.7))
+        return self.time_limit
+
+    def _record_turn_log(
+        self,
+        raw_state: Any,
+        valid_actions: list[Any],
+        action: Any,
+        player: int,
+        elapsed_ms: float,
+    ) -> None:
+        self._turn_logs.append(
+            {
+                "state": raw_state,
+                "raw_state": raw_state,
+                "valid_actions": list(valid_actions),
+                "action": action,
+                "player": player,
+                "elapsed_ms": round(elapsed_ms, 3),
+            }
+        )
+
+    def _decide(
+        self, raw_state: Any, valid_actions: list[Any], turn_budget: float
+    ) -> tuple[Any, Optional[Hashable], int]:
         try:
             state = self.parser(raw_state)
             action = self.agent.choose_action(
-                state, valid_actions=valid_actions, time_limit=self.time_limit
+                state, valid_actions=valid_actions, time_limit=turn_budget
             )
             return action, state.state_key(), state.current_player()
         finally:
@@ -67,20 +107,46 @@ class CompetitionRunner:
         t0 = time.perf_counter()
         fallback = valid_actions[0]
 
+        # Instant return on forced single-action turns (no search overhead)
+        if len(valid_actions) == 1:
+            player = self.my_player
+            try:
+                state = self.parser(raw_state)
+                player = state.current_player()
+                self._history.append((state.state_key(), fallback, player))
+            except Exception as exc:
+                logger.debug("Parser skipped on forced single move: %s", exc)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self._record_turn_log(raw_state, valid_actions, fallback, player, elapsed_ms)
+            logger.info(
+                "Turn complete (forced) | move=%r | elapsed_ms=%.2f",
+                fallback,
+                elapsed_ms,
+            )
+            return fallback
+
+        turn_budget = self._compute_turn_budget(valid_actions)
+
         if not self._busy_lock.acquire(blocking=False):
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             logger.warning(
                 "Previous search still unwinding; returning instant fallback=%r",
                 fallback,
+            )
+            self._record_turn_log(
+                raw_state, valid_actions, fallback, self.my_player, elapsed_ms
             )
             return fallback
 
         submitted = False
         try:
-            future = self._executor.submit(self._decide, raw_state, valid_actions)
+            future = self._executor.submit(
+                self._decide, raw_state, valid_actions, turn_budget
+            )
             submitted = True
             try:
                 action, state_key, player = future.result(
-                    timeout=max(0.05, self.time_limit + self.hard_timeout_slack)
+                    timeout=max(0.05, turn_budget + self.hard_timeout_slack)
                 )
             except concurrent.futures.TimeoutError:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -89,6 +155,9 @@ class CompetitionRunner:
                     elapsed_ms,
                     fallback,
                     raw_state,
+                )
+                self._record_turn_log(
+                    raw_state, valid_actions, fallback, self.my_player, elapsed_ms
                 )
                 return fallback
 
@@ -105,10 +174,12 @@ class CompetitionRunner:
                 self._history.append((state_key, action, player))
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self._record_turn_log(raw_state, valid_actions, action, player, elapsed_ms)
             logger.info(
-                "Turn complete | move=%r | elapsed_ms=%.2f | raw_state=%r",
+                "Turn complete | move=%r | elapsed_ms=%.2f | budget_s=%.2f | raw_state=%r",
                 action,
                 elapsed_ms,
+                turn_budget,
                 raw_state,
             )
             return action
@@ -120,13 +191,39 @@ class CompetitionRunner:
                 fallback,
                 exc,
             )
+            self._record_turn_log(
+                raw_state, valid_actions, fallback, self.my_player, elapsed_ms
+            )
             return fallback
         finally:
             if not submitted:
                 self._busy_lock.release()
 
+    def _write_match_log(self, winner: Optional[int]) -> Optional[Path]:
+        if self.match_log_dir is None or not self._turn_logs:
+            return None
+        try:
+            self.match_log_dir.mkdir(parents=True, exist_ok=True)
+            ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+            log_path = self.match_log_dir / f"{ts}.jsonl"
+            payload = {
+                "my_player": self.my_player,
+                "winner": winner,
+                "turns": [
+                    {**turn, "winner": winner}
+                    for turn in self._turn_logs
+                ],
+            }
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(payload, default=str) + "\n")
+            self.last_match_log_path = log_path
+            return log_path
+        except Exception as exc:
+            logger.warning("Failed to write match log: %s", exc)
+            return None
+
     def finish_match(self, winner: Optional[int]) -> None:
-        """Call at match end so the agent learns from wins/losses."""
+        """Call at match end so the agent learns from wins/losses and logs JSONL."""
         if self._history:
             self.agent.on_game_end(self._history, winner, self.my_player)
             logger.info(
@@ -135,7 +232,11 @@ class CompetitionRunner:
                 self.my_player,
                 len(self._history),
             )
-            self._history = []
+        log_path = self._write_match_log(winner)
+        if log_path is not None:
+            logger.info("Match log saved | path=%s", log_path)
+        self._history = []
+        self._turn_logs = []
 
     def close(self) -> None:
         self._executor.shutdown(wait=False)
