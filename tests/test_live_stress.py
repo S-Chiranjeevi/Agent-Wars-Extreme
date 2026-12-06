@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import random
+import threading
 import time
 from types import SimpleNamespace
 
+from agentwars.core.base import BaseAgent
 from agentwars.core.memory import ExperienceMemory
 from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.live_game import LiveGameState, parse_raw_state
@@ -335,3 +337,145 @@ def test_replay_losses_ingests_and_blocks_bad_move(tmp_path):
     mem = ExperienceMemory(str(mem_file))
     key = LiveGameState(3, 3, 3).state_key()
     assert mem.is_known_mistake(key, 0)
+
+
+def test_forced_3ply_win_and_defense(tmp_path):
+    runner = _make_runner(str(tmp_path / "3ply.json"), time_limit=1.0, max_depth=9)
+    try:
+        # 1. 3-ply forced win on 5x5 k=4:
+        # P1 has (2,1)=1 and (2,2)=1 with (2,0)=0, (2,3)=0, (2,4)=0.
+        # Playing (2,3)=13 creates an open-3 (_XXX_) that wins in 3 plies
+        # regardless of whether P2 blocks (2,0) or (2,4).
+        board_win = [0] * 25
+        board_win[11] = 1
+        board_win[12] = 1
+        board_win[0] = -1
+        board_win[1] = -1
+        raw_win = {
+            "rows": 5,
+            "cols": 5,
+            "win_k": 4,
+            "board": board_win,
+            "player": 1,
+        }
+        runner.reset_match(my_player=1)
+        valid_win = [i for i, v in enumerate(board_win) if v == 0]
+        assert runner.play(raw_win, valid_actions=valid_win) == 13
+
+        # 2. 3-ply forced defense on 3x3:
+        # P1 has (0,0) and (2,2); P2 (-1) has (1,1).
+        # Any corner (2 or 6) lets P1 fork and win by ply 3; P2 must play an edge.
+        raw_def = {
+            "board": [
+                [1, 0, 0],
+                [0, -1, 0],
+                [0, 0, 1],
+            ],
+            "player": -1,
+            "win_k": 3,
+        }
+        runner.reset_match(my_player=-1)
+        move = runner.play(raw_def, valid_actions=[2, 6, 1, 3, 5, 7])
+        assert move in {1, 3, 5, 7}
+    finally:
+        runner.close()
+
+
+class _SlowThenFastAgent(BaseAgent):
+    name = "SlowThenFast"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def choose_action(self, state, valid_actions=None, time_limit=3.5):
+        self.calls += 1
+        if self.calls == 1:
+            time.sleep(0.35)
+        return valid_actions[-1]
+
+
+def test_competition_runner_rapid_concurrency_no_deadlock(tmp_path):
+    agent = _SlowThenFastAgent()
+    runner = CompetitionRunner(
+        parser=parse_raw_state,
+        agent=agent,
+        memory_path=str(tmp_path / "concurrency.json"),
+        time_limit=0.05,
+        hard_timeout_slack=0.03,
+    )
+    raw = {"rows": 3, "cols": 3, "win_k": 3, "board": [0] * 9, "player": 1}
+    try:
+        runner.reset_match(my_player=1)
+        # First call times out while worker thread still sleeps for 0.35s
+        first = runner.play(raw, valid_actions=[4, 0, 8])
+        assert first == 4
+
+        # Rapid back-to-back & concurrent calls while _busy_lock is held must not deadlock
+        results: list[int] = []
+        lock = threading.Lock()
+
+        def _fire(fallback_head: int) -> None:
+            res = runner.play(raw, valid_actions=[fallback_head, 1, 2])
+            with lock:
+                results.append(res)
+
+        threads = [threading.Thread(target=_fire, args=(i,)) for i in (5, 6, 7, 8)]
+        t0 = time.perf_counter()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=1.0)
+            assert not t.is_alive(), "Concurrent play() call deadlocked"
+        assert time.perf_counter() - t0 < 0.5
+        assert sorted(results) == [5, 6, 7, 8]
+
+        # Wait for the slow first worker to unwind and verify runner recovers cleanly
+        time.sleep(0.4)
+        recovered = runner.play(raw, valid_actions=[0, 1, 2])
+        assert recovered in (0, 1, 2)
+    finally:
+        runner.close()
+
+
+def test_ebf_cpu_load_latency_under_3_55s(tmp_path):
+    """High-branching 7x7 LiveGameState under background CPU contention must stay < 3.55s."""
+    runner = _make_runner(str(tmp_path / "cpu_load.json"), time_limit=3.4, max_depth=12)
+    stop_event = threading.Event()
+
+    def _cpu_burner() -> None:
+        x = 1
+        while not stop_event.is_set():
+            x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+
+    burners = [threading.Thread(target=_cpu_burner, daemon=True) for _ in range(2)]
+    for b in burners:
+        b.start()
+
+    try:
+        runner.reset_match(my_player=1)
+        board = [0] * 49
+        board[24] = 1
+        board[16] = -1
+        board[25] = 1
+        board[17] = -1
+        raw = {
+            "rows": 7,
+            "cols": 7,
+            "win_k": 4,
+            "board": board,
+            "player": 1,
+            "moves_played": 4,
+        }
+        valid = [i for i, v in enumerate(board) if v == 0]
+
+        for _ in range(3):
+            t0 = time.perf_counter()
+            move = runner.play(raw, valid_actions=valid)
+            elapsed = time.perf_counter() - t0
+            assert move in valid
+            assert elapsed < 3.55, f"CPU-load move took {elapsed:.3f}s >= 3.55s"
+    finally:
+        stop_event.set()
+        for b in burners:
+            b.join(timeout=1.0)
+        runner.close()
