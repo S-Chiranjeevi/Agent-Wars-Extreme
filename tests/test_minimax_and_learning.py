@@ -47,19 +47,25 @@ def test_alphabeta_never_exceeds_time_limit():
 
 
 def test_transposition_table_is_retained_across_turns():
-    agent = AlphaBetaAgent(max_depth=1, tt_capacity=20)
-    state = GridKState(3, 3, 3)
+    agent = AlphaBetaAgent(max_depth=1, tt_capacity=2)
+    first_state = GridKState(3, 3, 3)
+    first_key = first_state.state_key()
+    agent.choose_action(first_state, time_limit=0.2)
 
-    state = state.apply_action(4)
-    first_key = state.state_key()
-    agent.choose_action(state, time_limit=0.2)
+    second_state = first_state.apply_action(4)
+    second_key = second_state.state_key()
+    agent.choose_action(second_state, time_limit=0.2)
 
-    state = state.apply_action(0)
-    second_key = state.state_key()
-    agent.choose_action(state, time_limit=0.2)
+    # Refresh the first root before inserting a third position so the less
+    # recently searched subtree, rather than the useful root, is evicted.
+    agent.choose_action(first_state, time_limit=0.2)
+    third_state = second_state.apply_action(0)
+    third_key = third_state.state_key()
+    agent.choose_action(third_state, time_limit=0.2)
 
     assert first_key in agent._tt
-    assert second_key in agent._tt
+    assert second_key not in agent._tt
+    assert third_key in agent._tt
     assert len(agent._tt) <= agent.tt_capacity
 
 

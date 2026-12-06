@@ -8,6 +8,7 @@ import time
 from typing import Any, Hashable, Optional
 
 from agentwars.core.base import BaseAgent, GameState
+from agentwars.core.metrics import SearchMetrics
 from agentwars.core.memory import ExperienceMemory
 
 
@@ -68,6 +69,15 @@ class MCTSAgent(BaseAgent):
         self.rollout_depth = rollout_depth
         self.memory = memory if memory is not None else ExperienceMemory()
         self._rng = random.Random(seed)
+        self.last_search = SearchMetrics(engine="mcts")
+
+    def _record_search(self, started: float, iterations: int) -> None:
+        elapsed = time.perf_counter() - started
+        self.last_search = SearchMetrics(
+            engine="mcts",
+            iterations=iterations,
+            elapsed_seconds=elapsed,
+        )
 
     def choose_action(
         self,
@@ -75,22 +85,28 @@ class MCTSAgent(BaseAgent):
         valid_actions: Optional[list[Any]] = None,
         time_limit: float = 3.5,
     ) -> Any:
+        started = time.perf_counter()
+        iterations = 0
         actions = list(valid_actions) if valid_actions is not None else state.legal_actions()
         if not actions:
             raise ValueError("No valid actions available")
         if len(actions) == 1:
+            self._record_search(started, iterations)
             return actions[0]
 
-        deadline = time.perf_counter() + max(0.0, time_limit - 0.05)
+        safety_buffer = min(0.15, max(0.05, time_limit * 0.05))
+        deadline = started + max(0.0, time_limit - safety_buffer)
         root_player = state.current_player()
         root_key = state.state_key()
 
         # Immediate 1-ply win check
         for act in state.order_actions(actions):
             if time.perf_counter() >= deadline:
+                self._record_search(started, iterations)
                 return actions[0]
             nxt = state.apply_action(act)
             if nxt.is_terminal() and nxt.winner() == root_player:
+                self._record_search(started, iterations)
                 return act
 
         root = _MCTSNode(state=state)
@@ -101,6 +117,7 @@ class MCTSAgent(BaseAgent):
             root.untried_actions = safe
 
         while time.perf_counter() < deadline:
+            iterations += 1
             node = root
             # 1. Selection
             while not node.untried_actions and node.children:
@@ -135,6 +152,7 @@ class MCTSAgent(BaseAgent):
                 cur = cur.parent
 
         if not root.children:
+            self._record_search(started, iterations)
             return actions[0]
 
         # Select most visited child (with ExperienceMemory tie-breaker)
@@ -142,6 +160,7 @@ class MCTSAgent(BaseAgent):
             root.children,
             key=lambda c: c.visits + self.memory.get_bias(root_key, c.action) * 0.5,
         )
+        self._record_search(started, iterations)
         return best_child.action
 
     def _simulate(
@@ -158,12 +177,17 @@ class MCTSAgent(BaseAgent):
             legal = cur.legal_actions()
             if not legal:
                 break
-            ordered = cur.order_actions(legal)
+            if steps == 0:
+                candidates = cur.order_actions(legal)[:4]
+            elif len(legal) <= 4:
+                candidates = legal
+            else:
+                candidates = self._rng.sample(legal, 4)
 
-            # Use domain move ordering, then recognize immediate wins among the
-            # highest-priority candidates before sampling a biased rollout move.
+            # Bias the first rollout move by domain ordering, then use cheap
+            # random candidates and 1-ply wins to avoid repeated full ordering.
             winning_action = None
-            for action in ordered[:8]:
+            for action in candidates:
                 if time.perf_counter() >= deadline:
                     break
                 nxt = cur.apply_action(action)
@@ -171,10 +195,12 @@ class MCTSAgent(BaseAgent):
                     winning_action = action
                     break
 
+            if time.perf_counter() >= deadline:
+                break
             if winning_action is not None:
                 cur = cur.apply_action(winning_action)
             else:
-                cur = cur.apply_action(self._rng.choice(ordered[:4]))
+                cur = cur.apply_action(self._rng.choice(candidates))
             steps += 1
 
         if cur.is_terminal():
