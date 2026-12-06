@@ -59,7 +59,8 @@ class CompetitionRunner:
         match_log_dir: Optional[str | Path] = "data/match_logs",
     ) -> None:
         self.parser = parser
-        self.memory = ExperienceMemory(memory_path)
+        agent_mem = getattr(agent, "memory", None) if agent is not None else None
+        self.memory = agent_mem if isinstance(agent_mem, ExperienceMemory) else ExperienceMemory(memory_path)
         self.agent = agent if agent is not None else HybridPortfolioAgent(memory=self.memory)
         self.time_limit = time_limit
         self.hard_timeout_slack = hard_timeout_slack

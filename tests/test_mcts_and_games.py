@@ -67,3 +67,17 @@ def test_mcts_respects_time_limit_on_connect7():
     elapsed = time.perf_counter() - t0
     assert action in state.legal_actions()
     assert elapsed < 0.30
+
+
+def test_mcts_blocks_immediate_opponent_win_at_root():
+    from agentwars.games.grid_k import GridKState
+
+    # Opponent (-1) threatens immediate win at cell 5; player 1 must block at 5
+    board = (
+        1, 0, 0,
+        -1, -1, 0,
+        1, 0, 0,
+    )
+    state = GridKState(3, 3, 3, board=board, player=1, moves_played=4)
+    mcts = MCTSAgent(seed=42)
+    assert mcts.choose_action(state, time_limit=0.08) == 5
