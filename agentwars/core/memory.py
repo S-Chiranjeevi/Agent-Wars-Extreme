@@ -104,6 +104,24 @@ class ExperienceMemory:
         if self.filepath:
             self.save(self.filepath)
 
+    def prune_memory(self, max_entries: int = 50_000) -> int:
+        """Keep at most `max_entries` state keys ranked by total visits and penalty."""
+        if max_entries <= 0:
+            removed = len(self._table)
+            self._table.clear()
+            return removed
+        if len(self._table) <= max_entries:
+            return 0
+
+        ranked = sorted(
+            self._table.items(),
+            key=lambda kv: sum(st.visits + st.penalty for st in kv[1].values()),
+            reverse=True,
+        )
+        removed = len(self._table) - max_entries
+        self._table = dict(ranked[:max_entries])
+        return removed
+
     def save(self, filepath: Optional[str] = None) -> None:
         target = filepath or self.filepath
         if not target:

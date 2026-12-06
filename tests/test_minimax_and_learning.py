@@ -46,6 +46,23 @@ def test_alphabeta_never_exceeds_time_limit():
     assert elapsed < 0.30, f"Search exceeded budget: {elapsed:.3f}s"
 
 
+def test_transposition_table_is_retained_across_turns():
+    agent = AlphaBetaAgent(max_depth=1, tt_capacity=20)
+    state = GridKState(3, 3, 3)
+
+    state = state.apply_action(4)
+    first_key = state.state_key()
+    agent.choose_action(state, time_limit=0.2)
+
+    state = state.apply_action(0)
+    second_key = state.state_key()
+    agent.choose_action(state, time_limit=0.2)
+
+    assert first_key in agent._tt
+    assert second_key in agent._tt
+    assert len(agent._tt) <= agent.tt_capacity
+
+
 def test_experience_memory_learns_and_avoids_mistakes(tmp_path):
     mem_file = str(tmp_path / "mem.json")
     mem = ExperienceMemory(mem_file)

@@ -36,7 +36,9 @@ class _MCTSNode:
         self.player_who_moved = player_who_moved
         self.children: list[_MCTSNode] = []
         self.untried_actions: list[Any] = (
-            [] if state.is_terminal() else state.order_actions(state.legal_actions())
+            []
+            if state.is_terminal()
+            else list(reversed(state.order_actions(state.legal_actions())))
         )
         self.wins: float = 0.0
         self.visits: int = 0
@@ -79,16 +81,18 @@ class MCTSAgent(BaseAgent):
         if len(actions) == 1:
             return actions[0]
 
+        deadline = time.perf_counter() + max(0.0, time_limit - 0.05)
         root_player = state.current_player()
         root_key = state.state_key()
 
         # Immediate 1-ply win check
-        for act in actions:
+        for act in state.order_actions(actions):
+            if time.perf_counter() >= deadline:
+                return actions[0]
             nxt = state.apply_action(act)
             if nxt.is_terminal() and nxt.winner() == root_player:
                 return act
 
-        deadline = time.perf_counter() + max(0.05, time_limit - 0.05)
         root = _MCTSNode(state=state)
 
         # Filter out known fatal mistakes if safe alternatives exist
@@ -104,7 +108,7 @@ class MCTSAgent(BaseAgent):
 
             # 2. Expansion
             if node.untried_actions:
-                act = node.untried_actions.pop(0)
+                act = node.untried_actions.pop()
                 mover = node.state.current_player()
                 nxt_state = node.state.apply_action(act)
                 child = _MCTSNode(
@@ -117,7 +121,7 @@ class MCTSAgent(BaseAgent):
                 node = child
 
             # 3. Rollout (fast random/heuristic simulation)
-            winner = self._simulate(node.state, root_player)
+            winner = self._simulate(node.state, root_player, deadline)
 
             # 4. Backpropagation
             cur: Optional[_MCTSNode] = node
@@ -140,14 +144,37 @@ class MCTSAgent(BaseAgent):
         )
         return best_child.action
 
-    def _simulate(self, state: GameState, root_player: int) -> Optional[int]:
+    def _simulate(
+        self,
+        state: GameState,
+        root_player: int,
+        deadline: float = math.inf,
+    ) -> Optional[int]:
         cur = state
         steps = 0
         while not cur.is_terminal() and steps < self.rollout_depth:
+            if time.perf_counter() >= deadline:
+                break
             legal = cur.legal_actions()
             if not legal:
                 break
-            cur = cur.apply_action(self._rng.choice(legal))
+            ordered = cur.order_actions(legal)
+
+            # Use domain move ordering, then recognize immediate wins among the
+            # highest-priority candidates before sampling a biased rollout move.
+            winning_action = None
+            for action in ordered[:8]:
+                if time.perf_counter() >= deadline:
+                    break
+                nxt = cur.apply_action(action)
+                if nxt.is_terminal() and nxt.winner() == cur.current_player():
+                    winning_action = action
+                    break
+
+            if winning_action is not None:
+                cur = cur.apply_action(winning_action)
+            else:
+                cur = cur.apply_action(self._rng.choice(ordered[:4]))
             steps += 1
 
         if cur.is_terminal():

@@ -1,7 +1,8 @@
-"""Adversarial QA, tactical, latency, fuzz, and memory regression tests."""
+"""Adversarial QA, tactical, latency, fuzz, and memory regression tests for LiveGameState & Runner."""
 
 from __future__ import annotations
 
+import json
 import random
 import time
 from types import SimpleNamespace
@@ -40,7 +41,7 @@ def test_forced_1ply_win_live_and_runner(tmp_path):
         valid = [8, 7, 6, 5, 2]
         assert runner.play(raw_state, valid_actions=valid) == 2
 
-        # Direct LiveGameState check on a 4x4 board (win_k=4), diagonal win at index 15
+        # Direct LiveGameState check on 4x4 (win_k=4), diagonal win at index 15
         board_4x4 = (
             1, -1, 0, 0,
             0, 1, -1, 0,
@@ -50,6 +51,13 @@ def test_forced_1ply_win_live_and_runner(tmp_path):
         state = LiveGameState(rows=4, cols=4, win_k=4, board=board_4x4, player=1, moves_played=6)
         agent = AlphaBetaAgent(max_depth=6)
         assert agent.choose_action(state, time_limit=0.5) == 15
+
+        # 5x5 k=4 immediate 1-ply win at index 3
+        b_win = [0] * 25
+        b_win[0], b_win[1], b_win[2] = 1, 1, 1
+        b_win[5], b_win[6], b_win[7] = -1, -1, -1
+        s_win = LiveGameState(rows=5, cols=5, win_k=4, board=tuple(b_win), player=1, moves_played=6)
+        assert agent.choose_action(s_win, time_limit=0.5) == 3
     finally:
         runner.close()
 
@@ -70,6 +78,14 @@ def test_forced_1ply_block_live_and_runner(tmp_path):
         }
         valid = [1, 3, 6, 7, 8]
         assert runner.play(raw_state, valid_actions=valid) == 8
+
+        # 5x5 k=4 immediate 1-ply block at index 8
+        b_blk = [0] * 25
+        b_blk[0], b_blk[1] = 1, 1
+        b_blk[5], b_blk[6], b_blk[7] = -1, -1, -1
+        s_blk = LiveGameState(rows=5, cols=5, win_k=4, board=tuple(b_blk), player=1, moves_played=5)
+        agent = AlphaBetaAgent(max_depth=9)
+        assert agent.choose_action(s_blk, time_limit=0.5) == 8
     finally:
         runner.close()
 
@@ -197,7 +213,6 @@ def test_fuzz_25_randomized_games_noisy_and_corrupted(tmp_path):
                 if rng.random() < 0.2:
                     raw_state = rng.choice(corrupt_payloads)
                 else:
-                    # Mix 2D/1D, string player IDs, object-style payloads, and unexpected fields
                     use_2d = rng.random() < 0.5
                     if use_2d:
                         board_payload = [
@@ -227,7 +242,6 @@ def test_fuzz_25_randomized_games_noisy_and_corrupted(tmp_path):
                         "unexpected_nested": {"turn": step, "noise": [1, None, "abc"]},
                         "server_ts": 123456789.0,
                     }
-                    # Occasionally drop optional fields or wrap in SimpleNamespace
                     if rng.random() < 0.3:
                         payload_dict.pop("win_k", None)
                     raw_state = (
@@ -253,7 +267,6 @@ def test_experience_memory_prevents_repeating_losing_move_in_live_game(tmp_path)
     mem_path = str(tmp_path / "regression_mem.json")
     runner = _make_runner(mem_path, time_limit=0.3, max_depth=1)
     try:
-        # Initial 3x3 LiveGameState
         raw_state = {
             "board": [0] * 9,
             "rows": 3,
@@ -263,13 +276,11 @@ def test_experience_memory_prevents_repeating_losing_move_in_live_game(tmp_path)
         }
         valid = list(range(9))
 
-        # Play opening move from initial state and record a loss
         runner.reset_match(my_player=1)
         first_move = runner.play(raw_state, valid_actions=valid)
         assert first_move in valid
         runner.finish_match(winner=-1)
 
-        # Reload ExperienceMemory from disk into a fresh runner to verify persistence
         runner2 = _make_runner(mem_path, time_limit=0.3, max_depth=1)
         try:
             state = parse_raw_state(raw_state)
@@ -284,3 +295,43 @@ def test_experience_memory_prevents_repeating_losing_move_in_live_game(tmp_path)
             runner2.close()
     finally:
         runner.close()
+
+
+def test_memory_pruning_preserves_high_value_entries():
+    mem = ExperienceMemory()
+    for i in range(50):
+        mem.record_game([(f"state_{i}", 0, 1)], winner=-1 if i < 10 else 1, my_player=1)
+    assert len(mem) == 50
+    removed = mem.prune_memory(max_entries=15)
+    assert removed == 35
+    assert len(mem) == 15
+
+
+def test_replay_losses_ingests_and_blocks_bad_move(tmp_path):
+    from scripts.replay_losses import ingest_match_log
+
+    mem_file = tmp_path / "mem.json"
+    log_file = tmp_path / "loss.json"
+    empty_raw = {"rows": 3, "cols": 3, "win_k": 3, "board": [0] * 9, "player": 1}
+    log_file.write_text(
+        json.dumps(
+            [
+                {
+                    "my_player": 1,
+                    "winner": 2,
+                    "turns": [{"state": empty_raw, "action": 0, "player": 1}],
+                },
+                {
+                    "my_player": 1,
+                    "winner": 2,
+                    "turns": [{"state": empty_raw, "action": 0, "player": 1}],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    assert ingest_match_log(log_file, mem_file) == 2
+    mem = ExperienceMemory(str(mem_file))
+    key = LiveGameState(3, 3, 3).state_key()
+    assert mem.is_known_mistake(key, 0)
