@@ -13,7 +13,7 @@ import argparse
 import os
 import sys
 import time
-from typing import Callable
+from typing import Callable, Hashable, Optional
 
 # Ensure repo root is importable when invoked as `python scripts/train_selfplay.py`
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,6 +28,55 @@ from agentwars.core.memory import ExperienceMemory
 from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.live_game import LiveGameState
+
+
+def canonicalize_grid_move(
+    board: tuple[int, ...],
+    player: int,
+    consecutive_passes: int,
+    action: int,
+    rows: int,
+    cols: int,
+) -> tuple[Hashable, int]:
+    """Map a grid `(board, player, consecutive_passes)` + `action` to its D4/D2 canonical form."""
+    n = rows * cols
+    if len(board) != n or not (0 <= action < n):
+        return (board, player, consecutive_passes), action
+
+    ar, ac = divmod(action, cols)
+    transforms: list[Callable[[int, int], tuple[int, int]]] = [
+        lambda r, c: (r, c),
+        lambda r, c: (r, cols - 1 - c),
+        lambda r, c: (rows - 1 - r, c),
+        lambda r, c: (rows - 1 - r, cols - 1 - c),
+    ]
+    if rows == cols:
+        transforms.extend(
+            [
+                lambda r, c: (c, r),
+                lambda r, c: (c, rows - 1 - r),
+                lambda r, c: (cols - 1 - c, r),
+                lambda r, c: (cols - 1 - c, rows - 1 - r),
+            ]
+        )
+
+    best_board: Optional[tuple[int, ...]] = None
+    best_action = action
+    for fn in transforms:
+        cand = [0] * n
+        for r in range(rows):
+            for c in range(cols):
+                nr, nc = fn(r, c)
+                cand[nr * cols + nc] = board[r * cols + c]
+        cand_t = tuple(cand)
+        nar, nac = fn(ar, ac)
+        n_act = nar * cols + nac
+        if best_board is None or cand_t < best_board or (cand_t == best_board and n_act < best_action):
+            best_board = cand_t
+            best_action = n_act
+
+    assert best_board is not None
+    return (best_board, player, consecutive_passes), best_action
 from agentwars.games.othello import OthelloState
 
 DEFAULT_BOOK_PATH = os.path.join(
@@ -175,3 +224,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+train = train_selfplay
