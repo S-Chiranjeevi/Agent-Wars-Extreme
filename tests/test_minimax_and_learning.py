@@ -47,19 +47,25 @@ def test_alphabeta_never_exceeds_time_limit():
 
 
 def test_transposition_table_is_retained_across_turns():
-    agent = AlphaBetaAgent(max_depth=1, tt_capacity=20)
-    state = GridKState(3, 3, 3)
+    agent = AlphaBetaAgent(max_depth=1, tt_capacity=2)
+    first_state = GridKState(3, 3, 3)
+    first_key = first_state.state_key()
+    agent.choose_action(first_state, time_limit=0.2)
 
-    state = state.apply_action(4)
-    first_key = state.state_key()
-    agent.choose_action(state, time_limit=0.2)
+    second_state = first_state.apply_action(4)
+    second_key = second_state.state_key()
+    agent.choose_action(second_state, time_limit=0.2)
 
-    state = state.apply_action(0)
-    second_key = state.state_key()
-    agent.choose_action(state, time_limit=0.2)
+    # Refresh the first root before inserting a third position so the less
+    # recently searched subtree, rather than the useful root, is evicted.
+    agent.choose_action(first_state, time_limit=0.2)
+    third_state = second_state.apply_action(0)
+    third_key = third_state.state_key()
+    agent.choose_action(third_state, time_limit=0.2)
 
     assert first_key in agent._tt
-    assert second_key in agent._tt
+    assert second_key not in agent._tt
+    assert third_key in agent._tt
     assert len(agent._tt) <= agent.tt_capacity
 
 
@@ -102,3 +108,116 @@ def test_alphabeta_dominates_connect4_and_tictactoe():
     )
     assert stats_c4.p1_wins >= stats_c4.p2_wins
     assert stats_c4.p1_max_ms < 350.0
+
+
+def test_experience_memory_symmetry_and_opening_bonus():
+    # Horizontal symmetry for Connect-K (6x7, col mode)
+    mem_c4 = ExperienceMemory(board_shape=(6, 7), action_mode="col")
+    s0 = ConnectKState(6, 7, 4)
+    # Player 1 plays col 0, Player -1 plays col 3
+    s1 = s0.apply_action(0)
+    s2 = s1.apply_action(3)
+    # Mirror of s1: Player 1 played col 6, Player -1 played col 3
+    s1_mirror = s0.apply_action(6)
+    s2_mirror = s1_mirror.apply_action(3)
+
+    # Record a 2-game loss on (s2, col 1) -> mirror (s2_mirror, col 5) must also be flagged!
+    for _ in range(2):
+        mem_c4.record_game(
+            [(s2.state_key(), 1, 1)],
+            winner=-1,
+            my_player=1,
+        )
+    assert mem_c4.is_known_mistake(s2.state_key(), 1)
+    assert mem_c4.is_known_mistake(s2_mirror.state_key(), 5)
+
+    # D4 rotational/reflectional symmetry for 3x3 GridKState
+    mem_ttt = ExperienceMemory(board_shape=(3, 3), action_mode="cell")
+    g0 = GridKState(3, 3, 3)
+    # Opening move at top-left corner (0) wins twice -> all 4 corners share the winning bonus!
+    for _ in range(2):
+        mem_ttt.record_game([(g0.state_key(), 0, 1), (g0.apply_action(0).state_key(), 4, -1)], winner=1, my_player=1)
+    for corner in (0, 2, 6, 8):
+        assert mem_ttt.get_bias(g0.state_key(), corner) > 0
+
+
+def test_experience_memory_prune_and_fast_io(tmp_path):
+    mem_file = str(tmp_path / "pruned.json")
+    mem = ExperienceMemory()
+    # Populate 500 distinct state keys
+    for i in range(500):
+        sk = ((i,), 1)
+        mem.record_game([(sk, i % 7, 1)], winner=1 if i % 2 == 0 else -1, my_player=1)
+
+    assert len(mem) == 500
+    removed = mem.prune_memory(max_entries=100)
+    assert removed == 400
+    assert len(mem) == 100
+
+    t0 = time.perf_counter()
+    mem.save(mem_file)
+    save_ms = (time.perf_counter() - t0) * 1000.0
+
+    t1 = time.perf_counter()
+    reloaded = ExperienceMemory(mem_file)
+    load_ms = (time.perf_counter() - t1) * 1000.0
+
+    assert len(reloaded) == 100
+    assert save_ms < 50.0, f"Save took {save_ms:.2f}ms"
+    assert load_ms < 50.0, f"Load took {load_ms:.2f}ms"
+
+
+def test_memorized_agent_avoids_repeated_losing_opening():
+    # Record a losing opening trap on ConnectKState(6, 7, 4) and verify AlphaBetaAgent avoids it
+    mem = ExperienceMemory(board_shape=(6, 7), action_mode="col")
+    s0 = ConnectKState(6, 7, 4)
+    root_key = s0.state_key()
+
+    # Simulate 2 losses after opening with column 3 (and its mirror)
+    for _ in range(2):
+        mem.record_game([(root_key, 3, 1)], winner=-1, my_player=1)
+
+    assert mem.is_known_mistake(root_key, 3)
+    assert mem.get_bias(root_key, 3) < 0
+
+    ab_mem = AlphaBetaAgent(name="AB-Mem", max_depth=2, memory=mem)
+    chosen = ab_mem.choose_action(s0, time_limit=0.2)
+    assert chosen != 3
+
+
+def test_depth_preferred_tt_replacement():
+    agent = AlphaBetaAgent(max_depth=4, tt_capacity=4)
+    # Insert 1 deep entry and 3 shallow entries
+    agent._store_tt("deep_root", depth=6, flag=0, value=100.0, best_act=4)
+    agent._store_tt("shallow_1", depth=1, flag=0, value=1.0, best_act=0)
+    agent._store_tt("shallow_2", depth=1, flag=0, value=2.0, best_act=1)
+    agent._store_tt("shallow_3", depth=1, flag=0, value=3.0, best_act=2)
+
+    # Shallower update to an existing key must NOT overwrite deeper entry
+    agent._store_tt("deep_root", depth=2, flag=0, value=0.0, best_act=0)
+    assert agent._tt["deep_root"][0] == 6
+
+    # Inserting a 5th entry at capacity must evict a shallow entry, not deep_root
+    agent._store_tt("mid_node", depth=3, flag=0, value=10.0, best_act=3)
+    assert len(agent._tt) == 4
+    assert "deep_root" in agent._tt
+    assert "mid_node" in agent._tt
+
+
+def test_three_ply_tactical_puzzle_with_quiescence_and_lmr():
+    # 3-ply fork puzzle: neither player has a 1-ply win, but playing 4 creates
+    # two simultaneous winning threats (0-4-8 and 6-4-2) for a forced ply-3 win.
+    fork_board = (
+        1, -1, 0,
+        -1, 0, 0,
+        1, 0, 0,
+    )
+    state = GridKState(3, 3, 3, board=fork_board, player=1, moves_played=4)
+
+    # Even at max_depth=2, quiescence extends at depth==0 to spot the ply-3 win
+    q_agent = AlphaBetaAgent(max_depth=2)
+    assert q_agent.choose_action(state, time_limit=0.5) == 4
+
+    # At max_depth=5 (triggers LMR for depth>=3, index>=4), still finds 4 fast
+    lmr_agent = AlphaBetaAgent(max_depth=5)
+    assert lmr_agent.choose_action(state, time_limit=0.5) == 4
