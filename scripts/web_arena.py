@@ -32,6 +32,21 @@ from agentwars.games.othello import OthelloState
 MEMORY_PATH = str(REPO_ROOT / "data" / "live_memory.json")
 SHARED_MEMORY = ExperienceMemory(MEMORY_PATH)
 
+ELO_RATINGS: dict[str, float] = {
+    "ChampionAB": 1200.0,
+    "SparringAB-6": 1200.0,
+    "MCTS-Bot": 1200.0,
+    "Greedy-Bot": 1200.0,
+    "Random-Bot": 1200.0,
+}
+MATCH_HISTORY: list[dict[str, Any]] = []
+
+
+def _update_elo(ra: float, rb: float, score_a: float, k: float = 32.0) -> tuple[float, float]:
+    expected_a = 1.0 / (1.0 + 10.0 ** ((rb - ra) / 400.0))
+    delta = k * (score_a - expected_a)
+    return ra + delta, rb - delta
+
 GAME_SPECS = {
     "live3": {"label": "Grid 3x3 (k=3)", "rows": 3, "cols": 3, "factory": lambda: LiveGameState(3, 3, 3)},
     "live5": {"label": "Grid 5x5 (k=4)", "rows": 5, "cols": 5, "factory": lambda: LiveGameState(5, 5, 4)},
@@ -119,6 +134,31 @@ def run_competition(game_key: str, opp_kind: str, rounds: int, games_per_round: 
                 "max_ms": round(st.p1_max_ms, 2),
                 "learned_states": len(SHARED_MEMORY),
                 "blocked_mistakes": mistake_count,
+            }
+        )
+        ra = ELO_RATINGS.get(champ.name, 1200.0)
+        rb = ELO_RATINGS.get(opp.name, 1200.0)
+        for _ in range(st.p1_wins):
+            ra, rb = _update_elo(ra, rb, 1.0)
+        for _ in range(st.draws):
+            ra, rb = _update_elo(ra, rb, 0.5)
+        for _ in range(st.p2_wins):
+            ra, rb = _update_elo(ra, rb, 0.0)
+        ELO_RATINGS[champ.name] = round(ra, 1)
+        ELO_RATINGS[opp.name] = round(rb, 1)
+        MATCH_HISTORY.append(
+            {
+                "game": game_key,
+                "round": r,
+                "champion": champ.name,
+                "opponent": opp.name,
+                "wins": st.p1_wins,
+                "draws": st.draws,
+                "losses": st.p2_wins,
+                "avg_ms": round(st.p1_avg_ms, 2),
+                "max_ms": round(st.p1_max_ms, 2),
+                "champion_elo": ELO_RATINGS[champ.name],
+                "opponent_elo": ELO_RATINGS[opp.name],
             }
         )
 
@@ -310,6 +350,20 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 {
                     "learned_states": len(SHARED_MEMORY),
                     "blocked_mistakes": mistake_count,
+                }
+            )
+        elif self.path == "/api/elo":
+            standings = sorted(
+                [{"name": k, "elo": round(v, 1)} for k, v in ELO_RATINGS.items()],
+                key=lambda x: x["elo"],
+                reverse=True,
+            )
+            self._send_json(
+                {
+                    "elo": {k: round(v, 1) for k, v in ELO_RATINGS.items()},
+                    "standings": standings,
+                    "matches": MATCH_HISTORY[-50:],
+                    "total_matches": len(MATCH_HISTORY),
                 }
             )
         else:
