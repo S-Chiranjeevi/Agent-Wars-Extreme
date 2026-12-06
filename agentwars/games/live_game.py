@@ -118,6 +118,17 @@ class LiveGameState(GameState):
         if len(actions) < 2:
             return list(actions)
 
+        # Before either side can have a near-complete line, tactical scanning
+        # cannot change the ranking; keep the cheap cached center order.
+        if self.moves_played < self.win_k - 1:
+            action_set = set(actions)
+            ordered = [action for action in self._cell_order if action in action_set]
+            if len(ordered) != len(actions):
+                for action in actions:
+                    if action not in self._cell_order:
+                        ordered.append(action)
+            return ordered
+
         board = self.board
         k = self.win_k
         me = self._player
@@ -151,25 +162,29 @@ class LiveGameState(GameState):
                 if theirs == k - 1 and len(empties) == 1:
                     blocks[empties[0]] += 1
 
-        cols = self.cols
-        center2r, center2c = self.rows - 1, cols - 1
-
-        def score_action(action: Any) -> tuple[int, int]:
-            if not isinstance(action, int) or action < 0 or action >= n:
-                return (0, 0)
+        action_set = set(actions)
+        winning: list[Any] = []
+        blocking: list[Any] = []
+        fork_moves: list[Any] = []
+        quiet: list[Any] = []
+        for action in self._cell_order:
+            if action not in action_set:
+                continue
             if wins[action]:
-                rank = 5
+                winning.append(action)
             elif blocks[action]:
-                rank = 4
+                blocking.append(action)
             elif forks[action] >= 2:
-                rank = 3
+                fork_moves.append(action)
             else:
-                rank = 1
-            row, col = divmod(action, cols)
-            centrality = -(abs(2 * row - center2r) + abs(2 * col - center2c))
-            return (rank, centrality)
-
-        return sorted(actions, key=score_action, reverse=True)
+                quiet.append(action)
+        # Preserve special legal actions such as pass, if a rules variant uses them.
+        ordered = winning + blocking + fork_moves + quiet
+        if len(ordered) != len(actions):
+            for action in actions:
+                if action not in self._cell_order:
+                    ordered.append(action)
+        return ordered
 
     def apply_action(self, action: int) -> LiveGameState:
         if action == -1:

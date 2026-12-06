@@ -328,12 +328,17 @@ def test_replay_losses_ingests_and_blocks_bad_move(tmp_path):
                     "winner": 2,
                     "turns": [{"state": empty_raw, "action": 0, "player": 1}],
                 },
+                {
+                    "my_player": 1,
+                    "winner": 2,
+                    "turns": [{"state": empty_raw, "action": 0, "player": 1}],
+                },
             ]
         ),
         encoding="utf-8",
     )
 
-    assert ingest_match_log(log_file, mem_file) == 2
+    assert ingest_match_log(log_file, mem_file) == 3
     mem = ExperienceMemory(str(mem_file))
     key = LiveGameState(3, 3, 3).state_key()
     assert mem.is_known_mistake(key, 0)

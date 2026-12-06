@@ -69,7 +69,8 @@ def test_experience_memory_learns_and_avoids_mistakes(tmp_path):
     state = GridKState(3, 3, 3)
     sk = state.state_key()
 
-    # Simulate 2 losses where move 0 was played by player 1
+    # Simulate 3 losses where move 0 was played by player 1
+    mem.record_game([(sk, 0, 1), (sk, 4, -1)], winner=-1, my_player=1)
     mem.record_game([(sk, 0, 1), (sk, 4, -1)], winner=-1, my_player=1)
     mem.record_game([(sk, 0, 1), (sk, 4, -1)], winner=-1, my_player=1)
 

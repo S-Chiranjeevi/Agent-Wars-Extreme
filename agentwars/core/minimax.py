@@ -75,11 +75,15 @@ class AlphaBetaAgent(BaseAgent):
             if nxt.is_terminal() and nxt.winner() == self._root_player:
                 return act
 
-        # 2. Avoid known fatal mistakes from previous games if safe alternatives exist
+        # 2. Demote known repeated-mistake moves behind safe alternatives
+        #    without blinding search if a tactical defense requires them.
         safe_actions = [
             a for a in ordered if not self.memory.is_known_mistake(root_key, a)
         ]
-        candidate_actions = safe_actions if safe_actions else ordered
+        risky_actions = [
+            a for a in ordered if self.memory.is_known_mistake(root_key, a)
+        ]
+        candidate_actions = safe_actions + risky_actions if safe_actions else ordered
 
         # 3. Root forced-defense filter: eliminate moves that allow opponent
         #    an immediate 1-ply win on the very next turn (when safe moves exist).
@@ -208,9 +212,9 @@ class AlphaBetaAgent(BaseAgent):
                 if alpha < val < beta:
                     val = -self._negamax(nxt, depth - 1, -beta, -alpha, 1)
 
-            # Tie-break & opening-book bias only inside valid window
+            # Pure tie-breaker bias only inside valid window (never overrides real eval delta)
             if alpha_orig < val < beta_orig:
-                val += self.memory.get_bias(root_key, act) * 0.01
+                val += self.memory.get_bias(root_key, act) * 0.0001
 
             if val > best_val:
                 best_val = val

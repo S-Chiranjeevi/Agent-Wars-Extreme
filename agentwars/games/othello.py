@@ -7,6 +7,33 @@ from typing import Any, Hashable, Optional
 from agentwars.core.base import GameState
 
 _DIRS = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+_OTHELLO_GEOM_CACHE: dict[int, tuple[tuple[int, ...], tuple[tuple[int, tuple[int, ...]], ...], tuple[int, ...]]] = {}
+
+
+def _get_othello_geom(size: int):
+    cached = _OTHELLO_GEOM_CACHE.get(size)
+    if cached is not None:
+        return cached
+    corners = (0, size - 1, size * (size - 1), size * size - 1)
+    # Map each corner to its adjacent X-square and C-squares (danger squares when corner is empty)
+    corner_adj = (
+        (0, (1, size, size + 1)),
+        (size - 1, (size - 2, 2 * size - 1, 2 * size - 2)),
+        (size * (size - 1), (size * (size - 2), size * (size - 2) + 1, size * (size - 1) + 1)),
+        (size * size - 1, (size * size - 2, size * (size - 1) - 1, size * (size - 1) - 2)),
+    )
+    bad_set = {sq for _, adj in corner_adj for sq in adj}
+    corner_set = set(corners)
+    edges = tuple(
+        i
+        for i in range(size * size)
+        if i not in corner_set
+        and i not in bad_set
+        and (i < size or i >= size * (size - 1) or i % size == 0 or i % size == size - 1)
+    )
+    geom = (corners, corner_adj, edges)
+    _OTHELLO_GEOM_CACHE[size] = geom
+    return geom
 
 
 class OthelloState(GameState):
@@ -72,15 +99,28 @@ class OthelloState(GameState):
             i for i in range(self.size * self.size) if self._flips_for(i, self._player)
         ]
         if not moves:
-            # -1 represents a pass move when no flips are available
             moves = [-1]
         self._legal_cache = moves
         return moves
 
     def order_actions(self, actions: list[Any]) -> list[Any]:
-        s = self.size
-        corners = {0, s - 1, s * (s - 1), s * s - 1}
-        return sorted(actions, key=lambda a: (1 if a in corners else 0), reverse=True)
+        corners, corner_adj, edges = _get_othello_geom(self.size)
+        corner_set = set(corners)
+        edge_set = set(edges)
+        danger_set = {
+            sq for corner, adj in corner_adj if self.board[corner] == 0 for sq in adj
+        }
+
+        def rank(a: Any) -> int:
+            if a in corner_set:
+                return 4
+            if a in edge_set:
+                return 3
+            if a in danger_set:
+                return 0
+            return 2
+
+        return sorted(actions, key=rank, reverse=True)
 
     def apply_action(self, action: int) -> OthelloState:
         if action == -1:
@@ -107,7 +147,6 @@ class OthelloState(GameState):
             return True
         if 0 not in self.board:
             return True
-        # Terminal if neither player has any real move
         has_cur = any(self._flips_for(i, self._player) for i in range(self.size * self.size))
         if has_cur:
             return False
@@ -133,8 +172,34 @@ class OthelloState(GameState):
                 return 0.0
             return -1_000_000.0
 
-        s = self.size
-        corners = (0, s - 1, s * (s - 1), s * s - 1)
-        corner_score = sum(self.board[c] * player for c in corners) * 25.0
-        disc_diff = sum(self.board) * player
-        return corner_score + disc_diff
+        corners, corner_adj, edges = _get_othello_geom(self.size)
+        b = self.board
+        opp = -player
+
+        # 1. Corner ownership
+        score = sum(b[c] * player for c in corners) * 45.0
+
+        # 2. X/C-square penalty when adjacent corner is still empty
+        for corner, adj in corner_adj:
+            if b[corner] == 0:
+                for sq in adj:
+                    if b[sq] == player:
+                        score -= 14.0
+                    elif b[sq] == opp:
+                        score += 14.0
+
+        # 3. Stable outer edges
+        score += sum(b[e] * player for e in edges) * 4.5
+
+        # 4. Mobility (moves available) matters most before late endgame
+        empty_count = b.count(0)
+        if empty_count > 6:
+            my_mob = sum(1 for i in range(self.size * self.size) if self._flips_for(i, player))
+            opp_mob = sum(1 for i in range(self.size * self.size) if self._flips_for(i, opp))
+            score += (my_mob - opp_mob) * 4.0
+            # Slightly prefer fewer discs early to keep frontier flexibility
+            score -= sum(b) * player * 0.5
+        else:
+            score += sum(b) * player * 3.0
+
+        return score
