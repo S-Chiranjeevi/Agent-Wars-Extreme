@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from statistics import mean
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -13,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 from agentwars.arena import run_arena
 from agentwars.core.baselines import GreedyHeuristicAgent, RandomAgent
 from agentwars.core.hybrid import HybridPortfolioAgent
+from agentwars.core.metrics import SearchMetrics
 from agentwars.core.mcts import MCTSAgent
 from agentwars.games.breakthrough import BreakthroughState
 from agentwars.games.connect_k import ConnectKState
@@ -21,6 +23,19 @@ from agentwars.games.live_game import LiveGameState
 from agentwars.games.mancala import MancalaState
 from agentwars.games.nim import NimState
 from agentwars.games.othello import OthelloState
+
+
+class MeasuredPortfolioAgent(HybridPortfolioAgent):
+    """Collect per-decision engine metrics for benchmark output."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.search_samples: list[SearchMetrics] = []
+
+    def choose_action(self, state, valid_actions=None, time_limit=3.5):
+        action = super().choose_action(state, valid_actions, time_limit)
+        self.search_samples.append(self.last_search)
+        return action
 
 
 def run_benchmark(time_limit: float = 0.15, games: int = 6) -> None:
@@ -39,12 +54,13 @@ def run_benchmark(time_limit: float = 0.15, games: int = 6) -> None:
 
     for title, factory in suites:
         print(f"\n=== {title} (games={games}, budget={time_limit:.2f}s/move) ===")
-        champ = HybridPortfolioAgent(name="HybridAB-LMR", max_depth=12)
+        champ = MeasuredPortfolioAgent(name="HybridAB-LMR", max_depth=12)
         mcts = MCTSAgent(name="MCTS", seed=11)
         greedy = GreedyHeuristicAgent(name="Greedy")
         rnd = RandomAgent(name="Random", seed=23)
 
         for baseline in (rnd, greedy, mcts):
+            champ.search_samples.clear()
             st = run_arena(
                 factory, champ, baseline, num_games=games, time_limit=time_limit, learn=False
             )
@@ -54,6 +70,15 @@ def run_benchmark(time_limit: float = 0.15, games: int = 6) -> None:
                 f"({st.p1_win_rate:5.1%}) | "
                 f"avg={st.p1_avg_ms:6.2f}ms max={st.p1_max_ms:6.2f}ms"
             )
+            alpha = [m for m in champ.search_samples if m.engine == "alpha-beta"]
+            mcts_samples = [m for m in champ.search_samples if m.engine == "mcts"]
+            if alpha:
+                depth = mean(m.completed_depth for m in alpha)
+                nps = mean(m.nodes_per_second for m in alpha)
+                print(f"  Alpha-Beta decisions={len(alpha)} depth={depth:.2f} nodes/s={nps:.0f}")
+            if mcts_samples:
+                ips = mean(m.iterations_per_second for m in mcts_samples)
+                print(f"  MCTS decisions={len(mcts_samples)} simulations/s={ips:.0f}")
 
 
 if __name__ == "__main__":
