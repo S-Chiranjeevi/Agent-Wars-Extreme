@@ -18,6 +18,7 @@ from agentwars.core.memory import ExperienceMemory
 from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.live_game import LiveGameState
+from agentwars.games.othello import OthelloState
 
 
 def make_factory(game: str):
@@ -27,6 +28,8 @@ def make_factory(game: str):
         return lambda: LiveGameState(rows=5, cols=5, win_k=4)
     if game == "connect4":
         return lambda: ConnectKState(rows=6, cols=7, win_k=4)
+    if game == "othello":
+        return lambda: OthelloState(size=6)
     raise ValueError(f"Unknown game: {game}")
 
 
@@ -96,7 +99,7 @@ def run_league(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run virtual bot league with mistake learning")
-    parser.add_argument("--game", default="live5", choices=["live", "live5", "connect4"])
+    parser.add_argument("--game", default="live5", choices=["live", "live5", "connect4", "othello"])
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--games", type=int, default=6)
     parser.add_argument("--time-limit", type=float, default=0.12)
