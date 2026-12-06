@@ -221,3 +221,26 @@ def test_three_ply_tactical_puzzle_with_quiescence_and_lmr():
     # At max_depth=5 (triggers LMR for depth>=3, index>=4), still finds 4 fast
     lmr_agent = AlphaBetaAgent(max_depth=5)
     assert lmr_agent.choose_action(state, time_limit=0.5) == 4
+
+
+def test_nmp_razoring_and_forced_extension_tactical_accuracy():
+    from agentwars.games.live_game import LiveGameState
+
+    # 1. Forced-reply extension on LiveGameState(5, 5, 4):
+    # P1 has (2,1), (2,2); P2 has (0,0), (0,1), (0,2) threatening immediate win at (0,3)=3.
+    # P1 must block at index 3, and search must not prune the forced defense.
+    b = [0] * 25
+    b[0], b[1], b[2] = -1, -1, -1
+    b[11], b[12] = 1, 1
+    s_def = LiveGameState(rows=5, cols=5, win_k=4, board=tuple(b), player=1, moves_played=5)
+    agent = AlphaBetaAgent(max_depth=6)
+    assert agent.choose_action(s_def, time_limit=0.5) == 3
+
+    # 2. Tactical depth benchmark on 6x6 LiveGameState (NMP + Razoring enabled at depth>=3)
+    s_6x6 = LiveGameState(rows=6, cols=6, win_k=4)
+    t0 = time.perf_counter()
+    move = agent.choose_action(s_6x6, time_limit=0.4)
+    elapsed = time.perf_counter() - t0
+    assert move in s_6x6.legal_actions()
+    assert elapsed < 0.55
+    assert agent._nodes > 0

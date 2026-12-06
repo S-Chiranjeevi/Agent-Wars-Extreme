@@ -230,10 +230,11 @@ class AlphaBetaAgent(BaseAgent):
         beta: float,
         ply: int,
         prev_action: Any = None,
+        allow_null: bool = True,
     ) -> float:
         if same_player:
-            return self._negamax(nxt, depth, alpha, beta, ply, prev_action)
-        return -self._negamax(nxt, depth, -beta, -alpha, ply, prev_action)
+            return self._negamax(nxt, depth, alpha, beta, ply, prev_action, allow_null)
+        return -self._negamax(nxt, depth, -beta, -alpha, ply, prev_action, allow_null)
 
     def _quiescence(
         self,
@@ -376,6 +377,7 @@ class AlphaBetaAgent(BaseAgent):
         beta: float,
         ply: int,
         prev_action: Any = None,
+        allow_null: bool = True,
     ) -> float:
         self._nodes += 1
         if (self._nodes & 63) == 0:
@@ -416,32 +418,101 @@ class AlphaBetaAgent(BaseAgent):
         if not actions:
             return state.evaluate(player)
 
+        is_pv = (beta - alpha) > 1e-6
+        has_opp_threat = getattr(state, "has_immediate_winning_move", lambda _: False)(-player)
+
+        # Forced-reply / singular extension (+1 ply) when only 1 move exists or
+        # when defending against an immediate opponent winning threat.
+        extension = 0
+        if ply < 24 and (len(actions) == 1 or (has_opp_threat and depth <= 4)):
+            extension = 1
+
+        # Futility / Razoring at shallow non-PV frontier nodes (guarded against threats/mate)
+        if (
+            not is_pv
+            and not has_opp_threat
+            and extension == 0
+            and depth <= 2
+            and abs(alpha) < WIN_SCORE - 1000
+        ):
+            static_eval = state.evaluate(player)
+            margin = 600.0 if depth == 1 else 1200.0
+            if static_eval + margin <= alpha:
+                q_val = self._quiescence(state, alpha, beta, ply, q_depth=1)
+                if q_val <= alpha:
+                    return q_val
+
+        # Null-Move Pruning (depth >= 3, R=2) on non-PV, non-zugzwang nodes with verification
+        if (
+            allow_null
+            and not is_pv
+            and not has_opp_threat
+            and depth >= 3
+            and ply >= 1
+            and len(actions) >= 6
+            and abs(beta) < WIN_SCORE - 1000
+            and getattr(state, "consecutive_passes", 0) == 0
+        ):
+            if state.evaluate(player) >= beta:
+                try:
+                    null_state = state.apply_action(-1)
+                except (ValueError, TypeError):
+                    null_state = None
+                if (
+                    null_state is not None
+                    and not null_state.is_terminal()
+                    and null_state.current_player() == -player
+                ):
+                    null_beta = min(beta, math.nextafter(beta, -math.inf))
+                    null_val = -self._negamax(
+                        null_state,
+                        depth - 3,
+                        -beta,
+                        -null_beta,
+                        ply + 1,
+                        None,
+                        allow_null=False,
+                    )
+                    if null_val >= beta:
+                        verify = self._negamax(
+                            state,
+                            depth - 2,
+                            null_beta,
+                            beta,
+                            ply,
+                            prev_action,
+                            allow_null=False,
+                        )
+                        if verify >= beta:
+                            return verify
+
         killers = self._killers.get(ply, ())
         best_val = -math.inf
         best_act = actions[0]
+        next_depth = depth - 1 + extension
 
         for index, act in enumerate(actions):
             nxt = state.apply_action(act)
             same_player = nxt.current_player() == player
             if index == 0:
                 val = self._search_child(
-                    nxt, same_player, depth - 1, alpha, beta, ply + 1, act
+                    nxt, same_player, next_depth, alpha, beta, ply + 1, act
                 )
             else:
                 is_quiet = (tt_move is None or act != tt_move) and (act not in killers)
-                use_lmr = depth >= 3 and index >= 4 and is_quiet
-                search_depth = depth - 2 if use_lmr else depth - 1
+                use_lmr = depth >= 3 and index >= 4 and is_quiet and extension == 0
+                search_depth = max(0, next_depth - 1) if use_lmr else next_depth
                 null_beta = min(beta, math.nextafter(alpha, math.inf))
                 val = self._search_child(
                     nxt, same_player, search_depth, alpha, null_beta, ply + 1, act
                 )
                 if use_lmr and val > alpha:
                     val = self._search_child(
-                        nxt, same_player, depth - 1, alpha, null_beta, ply + 1, act
+                        nxt, same_player, next_depth, alpha, null_beta, ply + 1, act
                     )
                 if alpha < val < beta:
                     val = self._search_child(
-                        nxt, same_player, depth - 1, alpha, beta, ply + 1, act
+                        nxt, same_player, next_depth, alpha, beta, ply + 1, act
                     )
 
             if val > best_val:

@@ -6,15 +6,34 @@ game rules and SDK payload schema once revealed.
 
 from __future__ import annotations
 
+import random
 from typing import Any, Hashable, Optional
 
 from agentwars.core.base import GameState
+from agentwars.games.live_eval import evaluate_live_board
 
 # Module-level geometry caches so apply_action/evaluate/order_actions avoid
 # recomputing coordinates and bounds checks on every search node.
 _CELL_ORDER_CACHE: dict[tuple[int, int], tuple[int, ...]] = {}
 _WINDOWS_CACHE: dict[tuple[int, int, int], tuple[tuple[int, ...], ...]] = {}
 _WINDOW_MASKS_CACHE: dict[tuple[int, int, int], tuple[int, ...]] = {}
+_ZOBRIST_CACHE: dict[int, tuple[tuple[int, ...], tuple[int, ...], int, tuple[int, int, int]]] = {}
+
+
+def _get_zobrist_table(
+    n_cells: int,
+) -> tuple[tuple[int, ...], tuple[int, ...], int, tuple[int, int, int]]:
+    cached = _ZOBRIST_CACHE.get(n_cells)
+    if cached is not None:
+        return cached
+    rng = random.Random(0xA6E47_2026 ^ n_cells)
+    p1 = tuple(rng.getrandbits(64) for _ in range(n_cells))
+    p2 = tuple(rng.getrandbits(64) for _ in range(n_cells))
+    side = rng.getrandbits(64)
+    passes = (rng.getrandbits(64), rng.getrandbits(64), rng.getrandbits(64))
+    table = (p1, p2, side, passes)
+    _ZOBRIST_CACHE[n_cells] = table
+    return table
 
 
 def _get_cell_order(rows: int, cols: int) -> tuple[int, ...]:
@@ -92,9 +111,11 @@ class LiveGameState(GameState):
         "_cached_winner",
         "_winner_checked",
         "_cell_order",
+        "_windows",
         "_window_masks",
         "_plus_bits",
         "_minus_bits",
+        "_zobrist_hash",
     )
 
     def __init__(
@@ -108,6 +129,7 @@ class LiveGameState(GameState):
         last_move: Optional[int] = None,
         consecutive_passes: int = 0,
         bitboards: Optional[tuple[int, int]] = None,
+        zobrist_hash: Optional[int] = None,
     ) -> None:
         self.rows = rows
         self.cols = cols
@@ -120,6 +142,7 @@ class LiveGameState(GameState):
         self._cached_winner: Optional[int] = None
         self._winner_checked = False
         self._cell_order = _get_cell_order(rows, cols)
+        self._windows = _get_windows(rows, cols, win_k)
         self._window_masks = _get_window_masks(rows, cols, win_k)
         if bitboards is None:
             plus_bits = minus_bits = 0
@@ -132,6 +155,24 @@ class LiveGameState(GameState):
             self._minus_bits = minus_bits
         else:
             self._plus_bits, self._minus_bits = bitboards
+
+        if zobrist_hash is None:
+            p1_keys, p2_keys, side_key, pass_keys = _get_zobrist_table(rows * cols)
+            h = pass_keys[min(2, self.consecutive_passes)]
+            if self._player == -1:
+                h ^= side_key
+            for idx, cell in enumerate(self.board):
+                if cell == 1:
+                    h ^= p1_keys[idx]
+                elif cell == -1:
+                    h ^= p2_keys[idx]
+            self._zobrist_hash = h
+        else:
+            self._zobrist_hash = zobrist_hash
+
+    def zobrist_hash(self) -> int:
+        """Return the incrementally maintained 64-bit Zobrist hash."""
+        return self._zobrist_hash
 
     def state_key(self) -> Hashable:
         return (self.board, self._player, self.consecutive_passes)
@@ -225,7 +266,17 @@ class LiveGameState(GameState):
         return ordered
 
     def apply_action(self, action: int) -> LiveGameState:
+        p1_keys, p2_keys, side_key, pass_keys = _get_zobrist_table(self.rows * self.cols)
+        cur_pass_key = pass_keys[min(2, self.consecutive_passes)]
+
         if action == -1:
+            next_passes = self.consecutive_passes + 1
+            new_hash = (
+                self._zobrist_hash
+                ^ side_key
+                ^ cur_pass_key
+                ^ pass_keys[min(2, next_passes)]
+            )
             return LiveGameState(
                 rows=self.rows,
                 cols=self.cols,
@@ -234,8 +285,9 @@ class LiveGameState(GameState):
                 player=-self._player,
                 moves_played=self.moves_played,
                 last_move=None,
-                consecutive_passes=self.consecutive_passes + 1,
+                consecutive_passes=next_passes,
                 bitboards=(self._plus_bits, self._minus_bits),
+                zobrist_hash=new_hash,
             )
 
         if not (0 <= action < self.rows * self.cols):
@@ -248,6 +300,14 @@ class LiveGameState(GameState):
         bit = 1 << action
         plus_bits = self._plus_bits | bit if self._player == 1 else self._plus_bits
         minus_bits = self._minus_bits | bit if self._player == -1 else self._minus_bits
+        piece_key = p1_keys[action] if self._player == 1 else p2_keys[action]
+        new_hash = (
+            self._zobrist_hash
+            ^ piece_key
+            ^ side_key
+            ^ cur_pass_key
+            ^ pass_keys[0]
+        )
         return LiveGameState(
             rows=self.rows,
             cols=self.cols,
@@ -258,6 +318,7 @@ class LiveGameState(GameState):
             last_move=action,
             consecutive_passes=0,
             bitboards=(plus_bits, minus_bits),
+            zobrist_hash=new_hash,
         )
 
     def _compute_winner(self) -> Optional[int]:
@@ -320,68 +381,19 @@ class LiveGameState(GameState):
                 return 0.0
             return -1_000_000.0
 
-        score = 0.0
-        rows, cols, k, b = self.rows, self.cols, self.win_k, self.board
         own_bits = self._plus_bits if player == 1 else self._minus_bits
         opp_bits = self._minus_bits if player == 1 else self._plus_bits
-        own_threats = opp_threats = 0
-        own_near = opp_near = 0
-
-        # Center control is cheap and useful in otherwise quiet positions.
-        center = cols // 2
-        for r in range(rows):
-            cell = b[r * cols + center]
-            if cell == player:
-                score += 3.0
-            elif cell == -player:
-                score -= 3.0
-
-        for window_mask in self._window_masks:
-            mine = (window_mask & own_bits).bit_count()
-            theirs = (window_mask & opp_bits).bit_count()
-
-            if theirs == 0 and mine:
-                empty = k - mine
-                if empty == 1:
-                    own_threats += 1
-                elif empty == 2:
-                    own_near += 1
-                if mine == 1:
-                    score += 2.0
-                elif mine == 2:
-                    score += 18.0
-                else:
-                    score += 90.0 + 25.0 * (mine - 3)
-            elif mine == 0 and theirs:
-                empty = k - theirs
-                if empty == 1:
-                    opp_threats += 1
-                elif empty == 2:
-                    opp_near += 1
-                if theirs == 1:
-                    score -= 2.4
-                elif theirs == 2:
-                    score -= 21.6
-                else:
-                    score -= 108.0 + 30.0 * (theirs - 3)
-
-        if own_threats:
-            score += 180.0 * own_threats
-            if own_threats >= 2:
-                score += 900.0 + 300.0 * (own_threats - 2)
-        if opp_threats:
-            score -= 225.0 * opp_threats
-            if opp_threats >= 2:
-                score -= 1_125.0 + 375.0 * (opp_threats - 2)
-
-        score += 11.0 * own_near - 13.2 * opp_near
-        # Tempo advantage: immediate threat on active player's turn is decisive
-        if self._player == player:
-            score += 40.0 * own_threats - 15.0 * opp_threats
-        else:
-            score += 15.0 * own_threats - 40.0 * opp_threats
-
-        return score
+        return evaluate_live_board(
+            self.board,
+            self.rows,
+            self.cols,
+            self.win_k,
+            player,
+            self._windows,
+            own_bits=own_bits,
+            opp_bits=opp_bits,
+            window_masks=self._window_masks,
+        )
 
 
 def parse_raw_state(raw_state: Any) -> LiveGameState:
