@@ -205,6 +205,7 @@ class ConnectKState(GameState):
                 else:
                     empty_idx = idx
             if my_cnt > 0 and opp_cnt == 0:
+                diag_mult = 1.15 if abs(win[1] - win[0]) in (cols - 1, cols + 1) else 1.0
                 if my_cnt == k - 1:
                     own_threats += 1
                     er, ec = divmod(empty_idx, cols)
@@ -215,8 +216,9 @@ class ConnectKState(GameState):
                         r_bottom = rows - 1 - er
                         if (player == 1 and r_bottom % 2 == 0) or (player == -1 and r_bottom % 2 == 1):
                             own_parity += 1
-                score += 10.0 ** (my_cnt - 1)
+                score += (10.0 ** (my_cnt - 1)) * diag_mult
             elif opp_cnt > 0 and my_cnt == 0:
+                diag_mult = 1.15 if abs(win[1] - win[0]) in (cols - 1, cols + 1) else 1.0
                 if opp_cnt == k - 1:
                     opp_threats += 1
                     er, ec = divmod(empty_idx, cols)
@@ -226,7 +228,7 @@ class ConnectKState(GameState):
                         r_bottom = rows - 1 - er
                         if (opp == 1 and r_bottom % 2 == 0) or (opp == -1 and r_bottom % 2 == 1):
                             opp_parity += 1
-                score -= (10.0 ** (opp_cnt - 1)) * 1.15
+                score -= (10.0 ** (opp_cnt - 1)) * 1.15 * diag_mult
 
         score += own_playable * 65.0 - opp_playable * 80.0
         score += own_parity * 24.0 - opp_parity * 28.0
