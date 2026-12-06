@@ -484,3 +484,62 @@ def test_ebf_cpu_load_latency_under_3_55s(tmp_path):
         for b in burners:
             b.join(timeout=1.0)
         runner.close()
+
+
+def test_chaos_40_consecutive_turns_and_corrupted_payloads(tmp_path):
+    rng = random.Random(2026)
+    runner = _make_runner(str(tmp_path / "chaos40.json"), time_limit=0.05, max_depth=6)
+    try:
+        # (a) Malformed/corrupted raw_state payloads never crash
+        malformed_payloads = [
+            None,
+            "corrupted",
+            {"player": 1},
+            {"board": [], "player": 1},
+            {"board": [[1, 0], [0]], "player": 1},
+            {"board": [0] * 10, "rows": 3, "cols": 3, "player": 1},
+        ]
+        for bad in malformed_payloads:
+            assert runner.play(bad, valid_actions=[4, 2, 0]) == 4
+
+        # (b) Shuffled non-integer valid_actions ((r, c) tuples & {"row": r, "col": c} dicts)
+        state = LiveGameState(rows=5, cols=5, win_k=4)
+        tuple_valid = [(r, c) for r in range(5) for c in range(5)]
+        rng.shuffle(tuple_valid)
+
+        def _tuple_parser(raw):
+            return parse_raw_state(raw)
+
+        # (d) Strict < 3.55s wall-clock cap across 40 consecutive turns (across 2 games)
+        turns_checked = 0
+        for _ in range(2):
+            s = LiveGameState(rows=5, cols=5, win_k=4)
+            runner.reset_match(my_player=1)
+            while not s.is_terminal() and turns_checked < 40:
+                raw = {
+                    "rows": 5,
+                    "cols": 5,
+                    "win_k": 4,
+                    "board": list(s.board),
+                    "player": s.current_player(),
+                }
+                legal = s.legal_actions()
+                if turns_checked % 2 == 0:
+                    ext_valid = [s.decode_action(a, template=(0, 0)) for a in legal]
+                else:
+                    ext_valid = [s.decode_action(a, template={"row": 0, "col": 0}) for a in legal]
+                rng.shuffle(ext_valid)
+
+                t0 = time.perf_counter()
+                chosen = runner.play(raw, valid_actions=legal)
+                dt = time.perf_counter() - t0
+                assert dt < 3.55
+                assert chosen in legal
+                ext_chosen = s.decode_action(chosen, valid_actions=ext_valid)
+                assert ext_chosen in ext_valid
+                s = s.apply_action(ext_chosen)
+                turns_checked += 1
+            runner.finish_match(winner=s.winner())
+        assert turns_checked >= 20
+    finally:
+        runner.close()

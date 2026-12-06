@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from itertools import islice
 import math
 import time
@@ -150,11 +151,7 @@ class AlphaBetaAgent(BaseAgent):
         best_score = -math.inf
 
         self._killers.clear()
-        if self._history:
-            for k in list(self._history.keys()):
-                self._history[k] >>= 1
-                if self._history[k] == 0:
-                    del self._history[k]
+        self._age_history()
 
         # 4. Iterative deepening (skip tight aspiration on shallow depths <= 4)
         previous_score: Optional[float] = None
@@ -182,6 +179,8 @@ class AlphaBetaAgent(BaseAgent):
                 best_score = cur_best_val
                 previous_score = cur_best_val
                 completed_depth = depth
+                # Age history scores between iterative-deepening iterations
+                self._age_history()
                 # Re-order root actions so PV move is searched first next iteration
                 if best_action in search_actions:
                     search_actions = [best_action] + [
@@ -221,6 +220,21 @@ class AlphaBetaAgent(BaseAgent):
             del self._tt[victim_key]
         self._tt[key] = (depth, flag, value, best_act)
 
+    def _has_opponent_immediate_threat(
+        self, state: GameState, actions: list[Any], player: int
+    ) -> bool:
+        """Fast 2-probe check for whether the opponent has an immediate 1-ply win."""
+        for probe in actions[:2]:
+            nxt = state.apply_action(probe)
+            if nxt.is_terminal() or nxt.current_player() == player:
+                continue
+            opp = nxt.current_player()
+            for opp_act in nxt.order_actions(nxt.legal_actions())[:6]:
+                after_opp = nxt.apply_action(opp_act)
+                if after_opp.is_terminal() and after_opp.winner() == opp:
+                    return True
+        return False
+
     def _search_child(
         self,
         nxt: GameState,
@@ -230,10 +244,15 @@ class AlphaBetaAgent(BaseAgent):
         beta: float,
         ply: int,
         prev_action: Any = None,
+        allow_null: bool = True,
     ) -> float:
         if same_player:
-            return self._negamax(nxt, depth, alpha, beta, ply, prev_action)
-        return -self._negamax(nxt, depth, -beta, -alpha, ply, prev_action)
+            return self._negamax(
+                nxt, depth, alpha, beta, ply, prev_action=prev_action, allow_null=allow_null
+            )
+        return -self._negamax(
+            nxt, depth, -beta, -alpha, ply, prev_action=prev_action, allow_null=allow_null
+        )
 
     def _quiescence(
         self,
@@ -365,7 +384,8 @@ class AlphaBetaAgent(BaseAgent):
         else:
             flag = EXACT
 
-        self._store_tt(root_key, depth, flag, best_val, best_act)
+        tt_key = state.tt_key() if hasattr(state, "tt_key") else root_key
+        self._store_tt(tt_key, depth, flag, best_val, best_act)
         return best_act, best_val
 
     def _negamax(
@@ -376,6 +396,7 @@ class AlphaBetaAgent(BaseAgent):
         beta: float,
         ply: int,
         prev_action: Any = None,
+        allow_null: bool = True,
     ) -> float:
         self._nodes += 1
         if (self._nodes & 63) == 0:
@@ -396,7 +417,7 @@ class AlphaBetaAgent(BaseAgent):
 
         alpha_orig = alpha
         beta_orig = beta
-        key = state.state_key()
+        key = state.tt_key() if hasattr(state, "tt_key") else state.state_key()
         tt_entry = self._tt.get(key)
         tt_move = None
         if tt_entry is not None:
@@ -412,9 +433,65 @@ class AlphaBetaAgent(BaseAgent):
                 if alpha >= beta:
                     return tt_val
 
-        actions = self._order_moves(state, state.legal_actions(), tt_move, ply, prev_action)
+        actions = self._order_moves(
+            state, state.legal_actions(), tt_move, ply, prev_action, depth=depth
+        )
         if not actions:
             return state.evaluate(player)
+
+        non_mate_window = (
+            abs(alpha) < WIN_SCORE - 10_000 and abs(beta) < WIN_SCORE - 10_000
+        )
+        static_eval: Optional[float] = None
+        in_threat: Optional[bool] = None
+
+        # Reverse Futility Pruning (depth <= 2)
+        if depth <= 2 and non_mate_window and len(actions) >= 3:
+            static_eval = state.evaluate(player)
+            margin = 120.0 * depth
+            if static_eval - margin >= beta:
+                in_threat = self._has_opponent_immediate_threat(state, actions, player)
+                if not in_threat:
+                    return static_eval - margin
+
+        # Null-Move Pruning (R=2, depth >= 3, zugzwang guard len(actions) >= 5)
+        if (
+            allow_null
+            and depth >= 3
+            and non_mate_window
+            and len(actions) >= 5
+            and hasattr(state, "_player")
+        ):
+            if static_eval is None:
+                static_eval = state.evaluate(player)
+            if static_eval >= beta and abs(static_eval) < WIN_SCORE - 10_000:
+                if in_threat is None:
+                    in_threat = self._has_opponent_immediate_threat(state, actions, player)
+                if not in_threat:
+                    null_state = copy.copy(state)
+                    null_state._player = -player  # type: ignore[attr-defined]
+                    if hasattr(null_state, "_legal_cache"):
+                        null_state._legal_cache = None  # type: ignore[attr-defined]
+                    null_val = -self._negamax(
+                        null_state,
+                        depth - 1 - 2,
+                        -beta,
+                        -beta + 1.0,
+                        ply + 1,
+                        prev_action=None,
+                        allow_null=False,
+                    )
+                    if null_val >= beta:
+                        return beta
+
+        # Forward Futility Pruning eligibility for quiet moves at depth <= 2
+        futility_prune = False
+        if depth <= 2 and non_mate_window and len(actions) >= 3:
+            if static_eval is None:
+                static_eval = state.evaluate(player)
+            margin = 120.0 * depth
+            if static_eval + margin <= alpha:
+                futility_prune = True
 
         killers = self._killers.get(ply, ())
         best_val = -math.inf
@@ -423,12 +500,15 @@ class AlphaBetaAgent(BaseAgent):
         for index, act in enumerate(actions):
             nxt = state.apply_action(act)
             same_player = nxt.current_player() == player
+            is_quiet = (tt_move is None or act != tt_move) and (act not in killers)
+            if futility_prune and index >= 1 and is_quiet and not nxt.is_terminal():
+                continue
+
             if index == 0:
                 val = self._search_child(
                     nxt, same_player, depth - 1, alpha, beta, ply + 1, act
                 )
             else:
-                is_quiet = (tt_move is None or act != tt_move) and (act not in killers)
                 use_lmr = depth >= 3 and index >= 4 and is_quiet
                 search_depth = depth - 2 if use_lmr else depth - 1
                 null_beta = min(beta, math.nextafter(alpha, math.inf))
@@ -473,6 +553,7 @@ class AlphaBetaAgent(BaseAgent):
         tt_move: Any,
         ply: int,
         prev_action: Any = None,
+        depth: int = 0,
     ) -> list[Any]:
         ordered = state.order_actions(actions)
         killers = self._killers.get(ply, ())
@@ -492,11 +573,25 @@ class AlphaBetaAgent(BaseAgent):
             else:
                 remaining.append(action)
 
-        if history:
+        use_mem_tiebreak = depth <= 2 and len(self.memory) > 0
+        if history or use_mem_tiebreak:
+            state_key = state.state_key() if use_mem_tiebreak else None
             remaining.sort(
-                key=lambda action: history.get(repr(action), 0), reverse=True
+                key=lambda action: (
+                    history.get(repr(action), 0),
+                    self.memory.get_bias(state_key, action) if use_mem_tiebreak else 0.0,
+                ),
+                reverse=True,
             )
         return tt_moves + killer_moves + counter_moves + remaining
+
+    def _age_history(self) -> None:
+        if not self._history:
+            return
+        for k in list(self._history.keys()):
+            self._history[k] >>= 1
+            if self._history[k] == 0:
+                del self._history[k]
 
     def _record_killer(self, ply: int, action: Any) -> None:
         slots = self._killers.setdefault(ply, [])

@@ -225,3 +225,63 @@ def test_build_runner_loads_trained_book_and_mock_server(tmp_path):
     )
     assert summary["turns"] > 0
     assert summary["match_log"] is not None
+
+
+def test_auto_loss_replay_self_heals_under_50ms(tmp_path):
+    from agentwars.games.live_game import LiveGameState, parse_raw_state
+
+    mem_path = str(tmp_path / "self_heal.json")
+    log_dir = tmp_path / "logs"
+    runner = CompetitionRunner(
+        parser=parse_raw_state,
+        memory_path=mem_path,
+        time_limit=0.15,
+        match_log_dir=log_dir,
+    )
+    try:
+        raw_state = {"rows": 3, "cols": 3, "win_k": 3, "board": [0] * 9, "player": 1}
+        # Play 2 lost matches with the same opening move so it becomes a known mistake
+        for _ in range(2):
+            runner.reset_match(my_player=1)
+            chosen = runner.play(raw_state, valid_actions=[0, 1, 2, 3, 4])
+            t0 = time.perf_counter()
+            runner.finish_match(winner=-1)
+            heal_ms = (time.perf_counter() - t0) * 1000.0
+            assert heal_ms < 50.0, f"Loss replay + save exceeded 50ms: {heal_ms:.2f}ms"
+
+        # Next match must block the repeated losing move
+        runner.reset_match(my_player=1)
+        sk = LiveGameState(rows=3, cols=3, win_k=3).state_key()
+        assert runner.memory.is_known_mistake(sk, chosen)
+    finally:
+        runner.close()
+
+
+def test_overlapping_play_calls_under_cpu_load_no_deadlock(tmp_path):
+    import threading
+
+    runner = CompetitionRunner(
+        parser=_parse_connect4,
+        agent=_HangingAgent(),
+        memory_path=str(tmp_path / "overlap.json"),
+        time_limit=0.05,
+        hard_timeout_slack=0.05,
+        match_log_dir=tmp_path / "logs",
+    )
+    try:
+        raw_state = {"board": [0] * 42, "heights": [0] * 7, "player": 1}
+        results: list[int] = []
+        t1 = threading.Thread(
+            target=lambda: results.append(runner.play(raw_state, valid_actions=[1, 2]))
+        )
+        t1.start()
+        time.sleep(0.01)
+        # Overlapping second call must not deadlock; returns instant fallback
+        t0 = time.perf_counter()
+        second = runner.play(raw_state, valid_actions=[4, 5])
+        assert (time.perf_counter() - t0) < 0.05
+        assert second == 4
+        t1.join(timeout=1.0)
+        assert results == [1]
+    finally:
+        runner.close()

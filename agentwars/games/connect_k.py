@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
+import random
 from typing import Any, Hashable, Optional
 
 from agentwars.core.base import GameState
 
 _CONNECT_ORDER_CACHE: dict[int, tuple[int, ...]] = {}
 _CONNECT_WINDOWS_CACHE: dict[tuple[int, int, int], tuple[tuple[int, ...], ...]] = {}
+_CONNECT_ZOBRIST_CACHE: dict[int, tuple[tuple[tuple[int, int], ...], int]] = {}
+
+
+def _get_connect_zobrist(size: int) -> tuple[tuple[tuple[int, int], ...], int]:
+    cached = _CONNECT_ZOBRIST_CACHE.get(size)
+    if cached is not None:
+        return cached
+    rng = random.Random(302600 + size)
+    pieces = tuple((rng.getrandbits(64), rng.getrandbits(64)) for _ in range(size))
+    player_key = rng.getrandbits(64)
+    table = (pieces, player_key)
+    _CONNECT_ZOBRIST_CACHE[size] = table
+    return table
 
 
 def _get_col_order(cols: int) -> tuple[int, ...]:
@@ -56,6 +70,8 @@ class ConnectKState(GameState):
         "_winner_checked",
         "_col_order",
         "_windows",
+        "_zobrist",
+        "_zobrist_table",
     )
 
     def __init__(
@@ -68,6 +84,7 @@ class ConnectKState(GameState):
         player: int = 1,
         moves_played: int = 0,
         last_move: Optional[tuple[int, int]] = None,
+        zobrist: Optional[int] = None,
     ) -> None:
         self.rows = rows
         self.cols = cols
@@ -81,9 +98,28 @@ class ConnectKState(GameState):
         self._winner_checked = False
         self._col_order = _get_col_order(cols)
         self._windows = _get_connect_windows(rows, cols, win_k)
+        z_table = _get_connect_zobrist(rows * cols)
+        self._zobrist_table = z_table
+        if zobrist is None:
+            pieces, player_key = z_table
+            h = 0
+            for idx, cell in enumerate(self.board):
+                if cell == 1:
+                    h ^= pieces[idx][0]
+                elif cell == -1:
+                    h ^= pieces[idx][1]
+            if self._player == -1:
+                h ^= player_key
+            self._zobrist = h
+        else:
+            self._zobrist = zobrist
 
     def state_key(self) -> Hashable:
         return (self.board, self._player)
+
+    def tt_key(self) -> int:
+        """O(1) incremental Zobrist hash for transposition table lookups."""
+        return self._zobrist
 
     def current_player(self) -> int:
         return self._player
@@ -105,6 +141,8 @@ class ConnectKState(GameState):
         new_heights = list(self.heights)
         new_heights[action] += 1
 
+        pieces, player_key = self._zobrist_table
+        piece_k = pieces[idx][0 if self._player == 1 else 1]
         return ConnectKState(
             rows=self.rows,
             cols=self.cols,
@@ -114,6 +152,7 @@ class ConnectKState(GameState):
             player=-self._player,
             moves_played=self.moves_played + 1,
             last_move=(r, action),
+            zobrist=self._zobrist ^ piece_k ^ player_key,
         )
 
     def _compute_winner(self) -> Optional[int]:

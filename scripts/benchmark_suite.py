@@ -212,15 +212,49 @@ def run_auto_tuner(
     return payload
 
 
+def benchmark_search_efficiency(time_limit: float = 0.20) -> list[dict[str, Any]]:
+    """Measure AlphaBetaAgent completed depth, node count, and nodes/sec within 0.20s."""
+    suites = [
+        ("LiveGrid-5x5-k4", lambda: LiveGameState(5, 5, 4)),
+        ("Connect4-6x7", lambda: ConnectKState(6, 7, 4)),
+        ("Othello-6x6", lambda: OthelloState(6)),
+    ]
+    rows: list[dict[str, Any]] = []
+    print(f"\n=== AlphaBeta Search Efficiency (budget={time_limit:.2f}s) ===")
+    for title, factory in suites:
+        ab = AlphaBetaAgent(name="AlphaBeta-16", max_depth=16)
+        state = factory()
+        act = ab.choose_action(state, time_limit=time_limit)
+        m = ab.last_search
+        nps = m.nodes / max(1e-6, m.elapsed_seconds)
+        row = {
+            "game": title,
+            "action": act,
+            "completed_depth": m.completed_depth,
+            "nodes": m.nodes,
+            "elapsed_ms": round(m.elapsed_seconds * 1000.0, 2),
+            "nodes_per_sec": round(nps, 1),
+        }
+        rows.append(row)
+        print(
+            f"{title:16s} | depth={m.completed_depth:2d} | nodes={m.nodes:6d} | "
+            f"elapsed={row['elapsed_ms']:6.2f}ms | nps={nps:8.1f}"
+        )
+    return rows
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AgentWars benchmark suite & auto-tuner")
     parser.add_argument("--time-limit", type=float, default=0.20)
     parser.add_argument("--games", type=int, default=8)
     parser.add_argument("--tune", action="store_true", help="Run SPSA + grid-sweep tuner")
+    parser.add_argument("--search-bench", action="store_true", help="Benchmark depth & nodes within 0.20s")
     parser.add_argument("--tune-out", default=str(REPO_ROOT / "data" / "tuned_params.json"))
     args = parser.parse_args()
     if args.tune:
         cfg = run_auto_tuner(output_path=args.tune_out)
         print(json.dumps(cfg, indent=2))
+    elif args.search_bench:
+        benchmark_search_efficiency(time_limit=args.time_limit)
     else:
         run_benchmark(time_limit=args.time_limit, games=args.games)

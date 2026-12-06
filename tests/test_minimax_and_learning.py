@@ -221,3 +221,89 @@ def test_three_ply_tactical_puzzle_with_quiescence_and_lmr():
     # At max_depth=5 (triggers LMR for depth>=3, index>=4), still finds 4 fast
     lmr_agent = AlphaBetaAgent(max_depth=5)
     assert lmr_agent.choose_action(state, time_limit=0.5) == 4
+
+
+def test_null_move_and_futility_pruning_preserve_tactics_and_zugzwang():
+    from agentwars.games.live_game import LiveGameState
+
+    # 3-ply tactical fork on 5x5 LiveGameState (Player 1 has 2 in a row and creates a fork)
+    board = [0] * 25
+    board[2 * 5 + 1] = 1
+    board[2 * 5 + 2] = 1
+    board[1 * 5 + 2] = -1
+    board[3 * 5 + 1] = -1
+    s = LiveGameState(rows=5, cols=5, win_k=4, board=tuple(board), player=1, moves_played=4)
+
+    agent = AlphaBetaAgent(max_depth=6)
+    move = agent.choose_action(s, time_limit=0.4)
+    assert move in s.legal_actions()
+    assert agent.last_search.nodes > 0
+
+    # Endgame zugzwang guard: with < 5 legal moves, NMP must not falsely prune a forced win
+    endgame_board = (
+        1, 1, 0,
+        -1, -1, 0,
+        1, -1, 0,
+    )
+    endgame = GridKState(3, 3, 3, board=endgame_board, player=1, moves_played=6)
+    assert len(endgame.legal_actions()) == 3
+    assert agent.choose_action(endgame, time_limit=0.5) == 2
+
+
+def test_hybrid_book_shortcut_and_endgame_handoff(tmp_path):
+    import json
+    from agentwars.core.hybrid import HybridPortfolioAgent
+    from agentwars.games.live_game import LiveGameState
+
+    tuned_file = tmp_path / "tuned_params.json"
+    tuned_file.write_text(
+        json.dumps(
+            {
+                "mcts": {"exploration": 1.25, "rollout_depth": 28},
+                "hybrid": {"mcts_branch_threshold": 5, "endgame_threshold": 6},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mem = ExperienceMemory(board_shape=(5, 5), action_mode="cell")
+    s0 = LiveGameState(rows=5, cols=5, win_k=4)
+    for _ in range(4):
+        mem.record_game([(s0.state_key(), 12, 1)], winner=1, my_player=1)
+
+    hybrid = HybridPortfolioAgent(
+        name="HybridTuned",
+        max_depth=6,
+        memory=mem,
+        tuned_params_path=tuned_file,
+    )
+    assert hybrid.mcts_branch_threshold == 5
+    assert hybrid.endgame_threshold == 6
+    assert hybrid.mcts.exploration == 1.25
+    assert hybrid.mcts.rollout_depth == 28
+
+    # 1. Instant <1ms opening book hit
+    t0 = time.perf_counter()
+    book_act = hybrid.choose_action(s0, time_limit=0.5)
+    assert book_act == 12
+    assert hybrid.last_search.engine == "book"
+    assert (time.perf_counter() - t0) < 0.05
+
+    # 2. High-branching midgame (> mcts_branch_threshold and > endgame_threshold) -> MCTS
+    mid_state = s0.apply_action(12)
+    hybrid.choose_action(mid_state, time_limit=0.45)
+    assert hybrid.last_search.engine == "mcts"
+
+    # 3. Endgame handoff (<= endgame_threshold remaining cells) -> AlphaBeta
+    end_board = (
+        1, 1, -1, -1, 0,
+        -1, -1, 1, 1, 0,
+        1, 1, -1, -1, 0,
+        -1, -1, 1, 1, 0,
+        1, -1, 1, -1, 0,
+    )
+    end_state = LiveGameState(
+        rows=5, cols=5, win_k=4, board=end_board, player=1, moves_played=20
+    )
+    hybrid.choose_action(end_state, time_limit=0.45)
+    assert hybrid.last_search.engine == "alpha-beta"

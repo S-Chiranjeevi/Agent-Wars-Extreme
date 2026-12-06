@@ -6,15 +6,31 @@ game rules and SDK payload schema once revealed.
 
 from __future__ import annotations
 
+import random
 from typing import Any, Hashable, Optional
 
 from agentwars.core.base import GameState
+from agentwars.games.live_eval import evaluate_live_board
 
-# Module-level geometry caches so apply_action/evaluate/order_actions avoid
-# recomputing coordinates and bounds checks on every search node.
+# Module-level geometry & Zobrist caches so apply_action/evaluate/order_actions avoid
+# recomputing coordinates, bounds checks, and tuple hashes on every search node.
 _CELL_ORDER_CACHE: dict[tuple[int, int], tuple[int, ...]] = {}
 _WINDOWS_CACHE: dict[tuple[int, int, int], tuple[tuple[int, ...], ...]] = {}
 _WINDOW_MASKS_CACHE: dict[tuple[int, int, int], tuple[int, ...]] = {}
+_ZOBRIST_CACHE: dict[int, tuple[tuple[tuple[int, int], ...], int, tuple[int, ...]]] = {}
+
+
+def _get_zobrist_table(size: int) -> tuple[tuple[tuple[int, int], ...], int, tuple[int, ...]]:
+    cached = _ZOBRIST_CACHE.get(size)
+    if cached is not None:
+        return cached
+    rng = random.Random(202600 + size)
+    pieces = tuple((rng.getrandbits(64), rng.getrandbits(64)) for _ in range(size))
+    player_key = rng.getrandbits(64)
+    pass_keys = tuple(rng.getrandbits(64) for _ in range(8))
+    table = (pieces, player_key, pass_keys)
+    _ZOBRIST_CACHE[size] = table
+    return table
 
 
 def _get_cell_order(rows: int, cols: int) -> tuple[int, ...]:
@@ -95,6 +111,8 @@ class LiveGameState(GameState):
         "_window_masks",
         "_plus_bits",
         "_minus_bits",
+        "_zobrist",
+        "_zobrist_table",
     )
 
     def __init__(
@@ -108,6 +126,7 @@ class LiveGameState(GameState):
         last_move: Optional[int] = None,
         consecutive_passes: int = 0,
         bitboards: Optional[tuple[int, int]] = None,
+        zobrist: Optional[int] = None,
     ) -> None:
         self.rows = rows
         self.cols = cols
@@ -133,8 +152,29 @@ class LiveGameState(GameState):
         else:
             self._plus_bits, self._minus_bits = bitboards
 
+        z_table = _get_zobrist_table(rows * cols)
+        self._zobrist_table = z_table
+        if zobrist is None:
+            pieces, player_key, pass_keys = z_table
+            h = 0
+            for idx, cell in enumerate(self.board):
+                if cell == 1:
+                    h ^= pieces[idx][0]
+                elif cell == -1:
+                    h ^= pieces[idx][1]
+            if self._player == -1:
+                h ^= player_key
+            h ^= pass_keys[min(self.consecutive_passes, len(pass_keys) - 1)]
+            self._zobrist = h
+        else:
+            self._zobrist = zobrist
+
     def state_key(self) -> Hashable:
         return (self.board, self._player, self.consecutive_passes)
+
+    def tt_key(self) -> int:
+        """O(1) incremental Zobrist hash for transposition table lookups."""
+        return self._zobrist
 
     def current_player(self) -> int:
         return self._player
@@ -287,7 +327,11 @@ class LiveGameState(GameState):
     def apply_action(self, action: Any) -> LiveGameState:
         if not isinstance(action, int) or isinstance(action, bool):
             action = self.encode_action(action)
+        pieces, player_key, pass_keys = self._zobrist_table
+        old_pass_k = pass_keys[min(self.consecutive_passes, len(pass_keys) - 1)]
         if action == -1:
+            new_passes = self.consecutive_passes + 1
+            new_pass_k = pass_keys[min(new_passes, len(pass_keys) - 1)]
             return LiveGameState(
                 rows=self.rows,
                 cols=self.cols,
@@ -296,8 +340,9 @@ class LiveGameState(GameState):
                 player=-self._player,
                 moves_played=self.moves_played,
                 last_move=None,
-                consecutive_passes=self.consecutive_passes + 1,
+                consecutive_passes=new_passes,
                 bitboards=(self._plus_bits, self._minus_bits),
+                zobrist=self._zobrist ^ player_key ^ old_pass_k ^ new_pass_k,
             )
 
         if not (0 <= action < self.rows * self.cols):
@@ -310,6 +355,8 @@ class LiveGameState(GameState):
         bit = 1 << action
         plus_bits = self._plus_bits | bit if self._player == 1 else self._plus_bits
         minus_bits = self._minus_bits | bit if self._player == -1 else self._minus_bits
+        piece_k = pieces[action][0 if self._player == 1 else 1]
+        new_zobrist = self._zobrist ^ piece_k ^ player_key ^ old_pass_k ^ pass_keys[0]
         return LiveGameState(
             rows=self.rows,
             cols=self.cols,
@@ -320,6 +367,7 @@ class LiveGameState(GameState):
             last_move=action,
             consecutive_passes=0,
             bitboards=(plus_bits, minus_bits),
+            zobrist=new_zobrist,
         )
 
     def _compute_winner(self) -> Optional[int]:

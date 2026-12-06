@@ -224,7 +224,30 @@ class CompetitionRunner:
 
     def finish_match(self, winner: Optional[int]) -> None:
         """Call at match end so the agent learns from wins/losses and logs JSONL."""
-        if self._history:
+        log_path = self._write_match_log(winner)
+        if log_path is not None:
+            logger.info("Match log saved | path=%s", log_path)
+
+        is_loss = winner is not None and winner != 0 and winner != self.my_player
+        replayed = False
+        if is_loss and log_path is not None:
+            try:
+                from scripts.replay_losses import ingest_match_log
+
+                target_mem = self.memory.filepath or "data/live_memory.json"
+                replayed = (
+                    ingest_match_log(
+                        log_path,
+                        memory_path=target_mem,
+                        memory=self.memory,
+                        max_entries=5000,
+                    )
+                    > 0
+                )
+            except Exception as exc:
+                logger.warning("Auto-replay on loss failed: %s", exc)
+
+        if self._history and not replayed:
             self.agent.on_game_end(self._history, winner, self.my_player)
             logger.info(
                 "Match finished | winner=%s | my_player=%s | moves_recorded=%d",
@@ -232,9 +255,6 @@ class CompetitionRunner:
                 self.my_player,
                 len(self._history),
             )
-        log_path = self._write_match_log(winner)
-        if log_path is not None:
-            logger.info("Match log saved | path=%s", log_path)
         self._history = []
         self._turn_logs = []
 

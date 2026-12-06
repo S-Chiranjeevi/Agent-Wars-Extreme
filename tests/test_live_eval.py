@@ -94,3 +94,53 @@ def test_evaluate_live_board_speed_1000_calls_7x7_under_50ms():
         evaluate_live_board(board, rows, cols, win_k, 1, windows)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert elapsed_ms < 50.0, f"1,000 calls on 7x7 took {elapsed_ms:.2f}ms (>= 50ms)"
+
+
+def test_zobrist_incremental_parity_and_nps():
+    from agentwars.core.minimax import AlphaBetaAgent
+    from agentwars.games.connect_k import ConnectKState
+    from agentwars.games.live_game import LiveGameState
+
+    # 1. LiveGameState incremental Zobrist parity + transposition invariance
+    s = LiveGameState(rows=5, cols=5, win_k=4)
+    for act in (12, 6, 13, 7, -1):
+        s = s.apply_action(act)
+        fresh = LiveGameState(
+            rows=5,
+            cols=5,
+            win_k=4,
+            board=s.board,
+            player=s.current_player(),
+            moves_played=s.moves_played,
+            last_move=s.last_move,
+            consecutive_passes=s.consecutive_passes,
+        )
+        assert s.tt_key() == fresh.tt_key()
+
+    # Different move order reaching identical board/player must produce identical Zobrist key
+    a = LiveGameState(5, 5, 4).apply_action(0).apply_action(1).apply_action(2)
+    b = LiveGameState(5, 5, 4).apply_action(2).apply_action(1).apply_action(0)
+    assert a.state_key() == b.state_key()
+    assert a.tt_key() == b.tt_key()
+
+    # 2. ConnectKState incremental Zobrist parity
+    c = ConnectKState(6, 7, 4)
+    for col in (3, 3, 2, 4, 1):
+        c = c.apply_action(col)
+        fresh_c = ConnectKState(
+            rows=6,
+            cols=7,
+            win_k=4,
+            board=c.board,
+            heights=c.heights,
+            player=c.current_player(),
+            moves_played=c.moves_played,
+            last_move=c.last_move,
+        )
+        assert c.tt_key() == fresh_c.tt_key()
+
+    # 3. Measure nodes/sec with Zobrist TT
+    ab = AlphaBetaAgent(max_depth=10)
+    ab.choose_action(ConnectKState(6, 7, 4), time_limit=0.15)
+    nps = ab.last_search.nodes / max(1e-6, ab.last_search.elapsed_seconds)
+    assert nps > 5_000.0, f"Expected fast Zobrist TT search, got {nps:.1f} nps"
