@@ -290,8 +290,6 @@ class ExperienceMemory:
             return True
         if stats.losses >= 2 and stats.wins == 0:
             return True
-        if stats.losses >= 3 and stats.win_rate() < 0.25:
-            return True
         return False
 
     def suggest_book_move(

@@ -101,19 +101,37 @@ class AlphaBetaAgent(BaseAgent):
                 self._record_search(start, completed_depth)
                 return act
 
-        # 2. Avoid known repeated mistakes when safe alternatives are available.
-        root_mem_table = self.memory._table.get(self.memory._k(root_key))
+        # 2. Avoid known repeated mistakes when safe alternatives are available
+        #    (canonicalized when ExperienceMemory uses symmetry folding).
         self._root_biases = {}
-        if root_mem_table:
-            safe_actions = []
-            for a in ordered:
-                ak = self.memory._a(a)
-                st = root_mem_table.get(ak)
-                if st is not None:
-                    self._root_biases[ak] = st.score_bias()
-                if not self.memory.is_known_mistake(root_key, a):
-                    safe_actions.append(a)
-            candidate_actions = safe_actions if safe_actions else ordered
+        if self.memory._table:
+            batch = (
+                getattr(self.memory.symmetry_fn, "canonicalize_many", None)
+                if self.memory.symmetry_fn
+                else None
+            )
+            if batch is not None:
+                c_key0, c_actions = batch(root_key, ordered)
+                mem_table = self.memory._table.get(self.memory._k(c_key0))
+            else:
+                c_key0, _ = self.memory.canonicalize(root_key, ordered[0])
+                c_actions = [
+                    self.memory.canonicalize(root_key, a)[1] for a in ordered
+                ]
+                mem_table = self.memory._table.get(self.memory._k(c_key0))
+
+            if mem_table:
+                safe_actions = []
+                for a, c_act in zip(ordered, c_actions):
+                    st = mem_table.get(self.memory._a(c_act))
+                    if st is not None:
+                        self._root_biases[self.memory._a(a)] = st.score_bias()
+                    if not self.memory.is_known_mistake(root_key, a):
+                        safe_actions.append(a)
+                candidate_actions = safe_actions if safe_actions else ordered
+            else:
+                safe_actions = ordered
+                candidate_actions = ordered
         else:
             safe_actions = ordered
             candidate_actions = ordered
@@ -177,14 +195,9 @@ class AlphaBetaAgent(BaseAgent):
                 if self._history[k] == 0:
                     del self._history[k]
 
-        # 4. Iterative deepening with endgame solver extension & half-budget guard
-        effective_max_depth = (
-            max(self.max_depth, 24)
-            if (self.max_depth >= 6 and len(search_actions) <= 6)
-            else self.max_depth
-        )
+        # 4. Iterative deepening to the configured depth (bounded by deadline).
         previous_score: Optional[float] = None
-        for depth in range(1, effective_max_depth + 1):
+        for depth in range(1, self.max_depth + 1):
             if time.perf_counter() >= self._deadline:
                 break
             try:
@@ -213,10 +226,10 @@ class AlphaBetaAgent(BaseAgent):
                     search_actions = [best_action] + [
                         a for a in search_actions if a != best_action
                     ]
-                # Stop early if a forced win is found or budget > 60% consumed on non-endgames
+                # Stop early when a forced win is found. The deadline guard in
+                # _check_time preserves the last completed iteration while using
+                # the full available budget for stronger play.
                 if best_score >= WIN_SCORE - 1000:
-                    break
-                if depth >= 4 and len(search_actions) > 6 and (time.perf_counter() - start) > budget * 0.60:
                     break
             except _SearchTimeout:
                 break
