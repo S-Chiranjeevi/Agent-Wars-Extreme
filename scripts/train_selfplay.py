@@ -26,8 +26,8 @@ from agentwars.core.baselines import GreedyHeuristicAgent
 from agentwars.core.mcts import MCTSAgent
 from agentwars.core.memory import ExperienceMemory
 from agentwars.core.minimax import AlphaBetaAgent
-from agentwars.games.connect_k import ConnectKState as LiveGameState
-from agentwars.games.grid_k import GridKState
+from agentwars.games.connect_k import ConnectKState
+from agentwars.games.live_game import LiveGameState
 from agentwars.games.othello import OthelloState
 
 DEFAULT_BOOK_PATH = os.path.join(
@@ -37,22 +37,24 @@ DEFAULT_BOOK_PATH = os.path.join(
 
 def _game_spec(game: str) -> tuple[Callable[[], GameState], tuple[int, int], str]:
     if game == "live":
-        return lambda: LiveGameState(rows=6, cols=7, win_k=4), (6, 7), "col"
-    if game == "tictactoe":
-        return lambda: GridKState(rows=3, cols=3, win_k=3), (3, 3), "cell"
+        return lambda: LiveGameState(rows=3, cols=3, win_k=3), (3, 3), "cell"
+    if game == "live5":
+        return lambda: LiveGameState(rows=5, cols=5, win_k=4), (5, 5), "cell"
+    if game == "connect4":
+        return lambda: ConnectKState(rows=6, cols=7, win_k=4), (6, 7), "col"
     if game == "othello":
         return lambda: OthelloState(size=6), (6, 6), "cell"
     raise ValueError(f"Unknown game: {game!r}")
 
 
 def train_selfplay(
-    game: str = "live",
+    game: str = "live5",
     output_path: str = DEFAULT_BOOK_PATH,
     greedy_games: int = 12,
     mcts_games: int = 8,
     selfplay_games: int = 10,
     max_depth: int = 5,
-    time_limit: float = 0.15,
+    time_limit: float = 0.12,
     max_entries: int = 2000,
     eval_games: int = 10,
 ) -> ExperienceMemory:
@@ -145,13 +147,15 @@ def train_selfplay(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train AgentWars self-play opening book.")
-    parser.add_argument("--game", choices=("live", "tictactoe", "othello"), default="live")
+    parser.add_argument(
+        "--game", choices=("live", "live5", "connect4", "othello"), default="live5"
+    )
     parser.add_argument("--output", default=DEFAULT_BOOK_PATH)
     parser.add_argument("--greedy-games", type=int, default=12)
     parser.add_argument("--mcts-games", type=int, default=8)
     parser.add_argument("--selfplay-games", type=int, default=10)
     parser.add_argument("--max-depth", type=int, default=5)
-    parser.add_argument("--time-limit", type=float, default=0.15)
+    parser.add_argument("--time-limit", type=float, default=0.12)
     parser.add_argument("--max-entries", type=int, default=2000)
     parser.add_argument("--eval-games", type=int, default=10)
     args = parser.parse_args()

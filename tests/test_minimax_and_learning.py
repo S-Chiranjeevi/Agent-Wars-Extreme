@@ -46,6 +46,23 @@ def test_alphabeta_never_exceeds_time_limit():
     assert elapsed < 0.30, f"Search exceeded budget: {elapsed:.3f}s"
 
 
+def test_transposition_table_is_retained_across_turns():
+    agent = AlphaBetaAgent(max_depth=1, tt_capacity=20)
+    state = GridKState(3, 3, 3)
+
+    state = state.apply_action(4)
+    first_key = state.state_key()
+    agent.choose_action(state, time_limit=0.2)
+
+    state = state.apply_action(0)
+    second_key = state.state_key()
+    agent.choose_action(state, time_limit=0.2)
+
+    assert first_key in agent._tt
+    assert second_key in agent._tt
+    assert len(agent._tt) <= agent.tt_capacity
+
+
 def test_experience_memory_learns_and_avoids_mistakes(tmp_path):
     mem_file = str(tmp_path / "mem.json")
     mem = ExperienceMemory(mem_file)
@@ -144,16 +161,18 @@ def test_experience_memory_prune_and_fast_io(tmp_path):
 
 
 def test_memorized_agent_avoids_repeated_losing_opening():
-    # Use TicTacToe with depth-1 AlphaBeta: un-memorized depth-1 can fall into
-    # a losing opening trap, whereas memorized agent avoids it and improves win-rate.
-    mem = ExperienceMemory(board_shape=(3, 3), action_mode="cell")
-    ab_mem = AlphaBetaAgent(name="AB-Mem", max_depth=1, memory=mem)
-    ab_opp = AlphaBetaAgent(name="AB-Strong", max_depth=5)
+    # Record a losing opening trap on ConnectKState(6, 7, 4) and verify AlphaBetaAgent avoids it
+    mem = ExperienceMemory(board_shape=(6, 7), action_mode="col")
+    s0 = ConnectKState(6, 7, 4)
+    root_key = s0.state_key()
 
-    # Train 6 games so ab_mem learns which depth-1 openings lose
-    run_arena(lambda: GridKState(3, 3, 3), ab_mem, ab_opp, num_games=6, time_limit=0.15, learn=True)
+    # Simulate 2 losses after opening with column 3 (and its mirror)
+    for _ in range(2):
+        mem.record_game([(root_key, 3, 1)], winner=-1, my_player=1)
 
-    # Verify at least one losing move was recorded as a mistake or negative bias
-    root_key = GridKState(3, 3, 3).state_key()
-    biases = [mem.get_bias(root_key, a) for a in range(9)]
-    assert any(b != 0.0 for b in biases)
+    assert mem.is_known_mistake(root_key, 3)
+    assert mem.get_bias(root_key, 3) < 0
+
+    ab_mem = AlphaBetaAgent(name="AB-Mem", max_depth=2, memory=mem)
+    chosen = ab_mem.choose_action(s0, time_limit=0.2)
+    assert chosen != 3

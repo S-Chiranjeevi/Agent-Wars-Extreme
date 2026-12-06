@@ -154,13 +154,14 @@ def make_grid_symmetry_fn(
     def canonicalize(state_key: Hashable, action: Any) -> tuple[Hashable, Any]:
         if (
             not isinstance(state_key, tuple)
-            or len(state_key) != 2
+            or len(state_key) < 2
             or not isinstance(state_key[0], tuple)
             or len(state_key[0]) != expected_len
         ):
             return state_key, action
 
-        board, player = state_key
+        board = state_key[0]
+        rest = state_key[1:]
         best_board: Optional[tuple[int, ...]] = None
         best_action: Any = action
 
@@ -177,7 +178,7 @@ def make_grid_symmetry_fn(
                 except TypeError:
                     pass
 
-        return (best_board, player), best_action
+        return (best_board, *rest), best_action
 
     return canonicalize
 
