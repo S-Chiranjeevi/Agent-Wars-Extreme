@@ -19,9 +19,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from agentwars.core.hybrid import HybridPortfolioAgent
 from agentwars.core.baselines import GreedyHeuristicAgent
 from agentwars.core.memory import ExperienceMemory
-from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.live_game import LiveGameState
 from agentwars.sdk_adapter import CompetitionRunner
@@ -105,7 +105,7 @@ def build_runner(
     book_path: Optional[str | Path] = None,
     match_log_dir: Optional[str | Path] = None,
 ) -> CompetitionRunner:
-    """Construct the competition runner backed by ExperienceMemory + AlphaBetaAgent."""
+    """Construct the competition runner backed by ExperienceMemory + HybridPortfolioAgent."""
     mem_file = memory_path or str(REPO_ROOT / "data" / "live_memory.json")
     curated_book = Path(book_path) if book_path is not None else TRAINED_BOOK_PATH
     log_dir = match_log_dir if match_log_dir is not None else (REPO_ROOT / "data" / "match_logs")
@@ -123,7 +123,9 @@ def build_runner(
             curated_book,
             len(runner.memory),
         )
-    runner.agent = AlphaBetaAgent(name="LiveAlphaBeta", max_depth=12, memory=runner.memory)
+    runner.agent = HybridPortfolioAgent(
+        name="LiveHybridChampion", max_depth=12, memory=runner.memory
+    )
     return runner
 
 

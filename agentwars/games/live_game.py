@@ -14,6 +14,7 @@ from agentwars.core.base import GameState
 # recomputing coordinates and bounds checks on every search node.
 _CELL_ORDER_CACHE: dict[tuple[int, int], tuple[int, ...]] = {}
 _WINDOWS_CACHE: dict[tuple[int, int, int], tuple[tuple[int, ...], ...]] = {}
+_WINDOW_MASKS_CACHE: dict[tuple[int, int, int], tuple[int, ...]] = {}
 
 
 def _get_cell_order(rows: int, cols: int) -> tuple[int, ...]:
@@ -51,6 +52,22 @@ def _get_windows(rows: int, cols: int, win_k: int) -> tuple[tuple[int, ...], ...
     return result
 
 
+def _get_window_masks(rows: int, cols: int, win_k: int) -> tuple[int, ...]:
+    key = (rows, cols, win_k)
+    cached = _WINDOW_MASKS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    masks: list[int] = []
+    for window in _get_windows(rows, cols, win_k):
+        mask = 0
+        for idx in window:
+            mask |= 1 << idx
+        masks.append(mask)
+    result = tuple(masks)
+    _WINDOW_MASKS_CACHE[key] = result
+    return result
+
+
 def normalize_player(player_id: Any) -> int:
     """Normalize SDK player IDs (e.g., 1, 2, -1, '1', 'P1') to 1 or -1."""
     if player_id in (1, "1", "P1", "p1", "X", "x"):
@@ -75,7 +92,9 @@ class LiveGameState(GameState):
         "_cached_winner",
         "_winner_checked",
         "_cell_order",
-        "_windows",
+        "_window_masks",
+        "_plus_bits",
+        "_minus_bits",
     )
 
     def __init__(
@@ -88,6 +107,7 @@ class LiveGameState(GameState):
         moves_played: int = 0,
         last_move: Optional[int] = None,
         consecutive_passes: int = 0,
+        bitboards: Optional[tuple[int, int]] = None,
     ) -> None:
         self.rows = rows
         self.cols = cols
@@ -100,7 +120,18 @@ class LiveGameState(GameState):
         self._cached_winner: Optional[int] = None
         self._winner_checked = False
         self._cell_order = _get_cell_order(rows, cols)
-        self._windows = _get_windows(rows, cols, win_k)
+        self._window_masks = _get_window_masks(rows, cols, win_k)
+        if bitboards is None:
+            plus_bits = minus_bits = 0
+            for idx, cell in enumerate(self.board):
+                if cell == 1:
+                    plus_bits |= 1 << idx
+                elif cell == -1:
+                    minus_bits |= 1 << idx
+            self._plus_bits = plus_bits
+            self._minus_bits = minus_bits
+        else:
+            self._plus_bits, self._minus_bits = bitboards
 
     def state_key(self) -> Hashable:
         return (self.board, self._player, self.consecutive_passes)
@@ -113,63 +144,85 @@ class LiveGameState(GameState):
             return []
         return [i for i, v in enumerate(self.board) if v == 0]
 
+    def has_immediate_winning_move(self, player: int) -> bool:
+        """Return whether ``player`` can complete a line in one placement."""
+        player = normalize_player(player)
+        own_bits = self._plus_bits if player == 1 else self._minus_bits
+        opp_bits = self._minus_bits if player == 1 else self._plus_bits
+        target = self.win_k - 1
+        for window_mask in self._window_masks:
+            if (window_mask & own_bits).bit_count() == target and not (window_mask & opp_bits):
+                return True
+        return False
+
     def order_actions(self, actions: list[Any]) -> list[Any]:
         """Try wins, forced blocks, and forks before positional moves in O(windows * k)."""
         if len(actions) < 2:
             return list(actions)
 
-        board = self.board
+        # Before either side can have a near-complete line, tactical scanning
+        # cannot change the ranking; keep the cheap cached center order.
+        if self.moves_played < self.win_k - 1:
+            action_set = set(actions)
+            ordered = [action for action in self._cell_order if action in action_set]
+            if len(ordered) != len(actions):
+                for action in actions:
+                    if action not in self._cell_order:
+                        ordered.append(action)
+            return ordered
+
         k = self.win_k
         me = self._player
-        opp = -me
-        n = len(board)
+        n = len(self.board)
+        my_bits = self._plus_bits if me == 1 else self._minus_bits
+        opp_bits = self._minus_bits if me == 1 else self._plus_bits
+        occupied_bits = my_bits | opp_bits
 
         wins = [0] * n
         blocks = [0] * n
         forks = [0] * n
-        empties: list[int] = []
+        # Bit counts evaluate each line without per-cell Python loops.
+        for window_mask in self._window_masks:
+            mine = (window_mask & my_bits).bit_count()
+            theirs = (window_mask & opp_bits).bit_count()
+            empty_count = k - mine - theirs
+            if theirs == 0 and empty_count:
+                empty_bits = window_mask & ~occupied_bits
+                first_bit = empty_bits & -empty_bits
+                if mine == k - 1 and empty_count == 1:
+                    wins[first_bit.bit_length() - 1] += 1
+                elif mine == k - 2 and empty_count == 2:
+                    remaining = empty_bits ^ first_bit
+                    forks[first_bit.bit_length() - 1] += 1
+                    forks[remaining.bit_length() - 1] += 1
+            elif mine == 0 and empty_count:
+                if theirs == k - 1 and empty_count == 1:
+                    empty_bits = window_mask & ~occupied_bits
+                    blocks[empty_bits.bit_length() - 1] += 1
 
-        # Single-pass window scan instead of O(actions * windows)
-        for win in self._windows:
-            mine = theirs = 0
-            empties.clear()
-            for idx in win:
-                cell = board[idx]
-                if cell == me:
-                    mine += 1
-                elif cell == opp:
-                    theirs += 1
-                else:
-                    empties.append(idx)
-            if theirs == 0 and empties:
-                if mine == k - 1 and len(empties) == 1:
-                    wins[empties[0]] += 1
-                elif mine == k - 2 and len(empties) == 2:
-                    forks[empties[0]] += 1
-                    forks[empties[1]] += 1
-            elif mine == 0 and empties:
-                if theirs == k - 1 and len(empties) == 1:
-                    blocks[empties[0]] += 1
-
-        cols = self.cols
-        center2r, center2c = self.rows - 1, cols - 1
-
-        def score_action(action: Any) -> tuple[int, int]:
-            if not isinstance(action, int) or action < 0 or action >= n:
-                return (0, 0)
+        action_set = set(actions)
+        winning: list[Any] = []
+        blocking: list[Any] = []
+        fork_moves: list[Any] = []
+        quiet: list[Any] = []
+        for action in self._cell_order:
+            if action not in action_set:
+                continue
             if wins[action]:
-                rank = 5
+                winning.append(action)
             elif blocks[action]:
-                rank = 4
+                blocking.append(action)
             elif forks[action] >= 2:
-                rank = 3
+                fork_moves.append(action)
             else:
-                rank = 1
-            row, col = divmod(action, cols)
-            centrality = -(abs(2 * row - center2r) + abs(2 * col - center2c))
-            return (rank, centrality)
-
-        return sorted(actions, key=score_action, reverse=True)
+                quiet.append(action)
+        # Preserve special legal actions such as pass, if a rules variant uses them.
+        ordered = winning + blocking + fork_moves + quiet
+        if len(ordered) != len(actions):
+            for action in actions:
+                if action not in self._cell_order:
+                    ordered.append(action)
+        return ordered
 
     def apply_action(self, action: int) -> LiveGameState:
         if action == -1:
@@ -182,6 +235,7 @@ class LiveGameState(GameState):
                 moves_played=self.moves_played,
                 last_move=None,
                 consecutive_passes=self.consecutive_passes + 1,
+                bitboards=(self._plus_bits, self._minus_bits),
             )
 
         if not (0 <= action < self.rows * self.cols):
@@ -191,6 +245,9 @@ class LiveGameState(GameState):
 
         new_board = list(self.board)
         new_board[action] = self._player
+        bit = 1 << action
+        plus_bits = self._plus_bits | bit if self._player == 1 else self._plus_bits
+        minus_bits = self._minus_bits | bit if self._player == -1 else self._minus_bits
         return LiveGameState(
             rows=self.rows,
             cols=self.cols,
@@ -200,6 +257,7 @@ class LiveGameState(GameState):
             moves_played=self.moves_played + 1,
             last_move=action,
             consecutive_passes=0,
+            bitboards=(plus_bits, minus_bits),
         )
 
     def _compute_winner(self) -> Optional[int]:
@@ -264,7 +322,8 @@ class LiveGameState(GameState):
 
         score = 0.0
         rows, cols, k, b = self.rows, self.cols, self.win_k, self.board
-        opp = -player
+        own_bits = self._plus_bits if player == 1 else self._minus_bits
+        opp_bits = self._minus_bits if player == 1 else self._plus_bits
         own_threats = opp_threats = 0
         own_near = opp_near = 0
 
@@ -274,17 +333,12 @@ class LiveGameState(GameState):
             cell = b[r * cols + center]
             if cell == player:
                 score += 3.0
-            elif cell == opp:
+            elif cell == -player:
                 score -= 3.0
 
-        for win in self._windows:
-            mine = theirs = 0
-            for idx in win:
-                cell = b[idx]
-                if cell == player:
-                    mine += 1
-                elif cell == opp:
-                    theirs += 1
+        for window_mask in self._window_masks:
+            mine = (window_mask & own_bits).bit_count()
+            theirs = (window_mask & opp_bits).bit_count()
 
             if theirs == 0 and mine:
                 empty = k - mine

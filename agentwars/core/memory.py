@@ -31,11 +31,16 @@ class ActionStats:
         return (self.wins + 0.5 * self.draws) / total
 
     def score_bias(self) -> float:
-        """Return a heuristic bias: positive for winning lines, negative for mistakes."""
+        """Return a bounded heuristic bias for winning lines and mistakes."""
         if self.visits == 0 and self.penalty == 0.0 and self.opening_bonus == 0.0:
             return 0.0
         wr = self.win_rate()
-        return (wr - 0.5) * min(self.visits, 12) * 6.0 + self.opening_bonus - self.penalty
+        raw = (
+            (wr - 0.5) * min(self.visits, 10) * 2.0
+            + self.opening_bonus
+            - min(self.penalty * 0.2, 6.0)
+        )
+        return max(-10.0, min(10.0, raw))
 
 
 def make_grid_symmetry_fn(
@@ -234,12 +239,14 @@ class ExperienceMemory:
     def is_known_mistake(
         self, state_key: Hashable, action: Any, threshold: float = 15.0
     ) -> bool:
-        """Return True if this (state, action) has a heavy loss penalty or trap record."""
+        """Return True only when repeated losses or a heavy penalty indicate a blunder."""
         c_key, c_act = self.canonicalize(state_key, action)
         sk = self._k(c_key)
         ak = self._a(c_act)
         stats = self._table.get(sk, {}).get(ak)
         if stats is None:
+            return False
+        if stats.wins > 0 or stats.draws > 0:
             return False
         if stats.penalty >= threshold:
             return True

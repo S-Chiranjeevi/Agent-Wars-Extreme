@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Any, Callable, Hashable, Optional
 
 from agentwars.core.base import BaseAgent, GameState
+from agentwars.core.hybrid import HybridPortfolioAgent
 from agentwars.core.memory import ExperienceMemory
-from agentwars.core.minimax import AlphaBetaAgent
 
 logger = logging.getLogger("agentwars.sdk")
 
@@ -38,7 +38,7 @@ class CompetitionRunner:
     ) -> None:
         self.parser = parser
         self.memory = ExperienceMemory(memory_path)
-        self.agent = agent if agent is not None else AlphaBetaAgent(memory=self.memory)
+        self.agent = agent if agent is not None else HybridPortfolioAgent(memory=self.memory)
         self.time_limit = time_limit
         self.hard_timeout_slack = hard_timeout_slack
         self.my_player = my_player

@@ -1,0 +1,379 @@
+"""Interactive Browser Competition Arena for AgentWars 2026.
+
+Run `python scripts/web_arena.py` and open http://127.0.0.1:8765 to run
+multi-game tournaments, inspect live boards & latency, and watch
+ExperienceMemory learn from mistakes across rounds.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from agentwars.arena import run_arena
+from agentwars.core.base import BaseAgent, GameState
+from agentwars.core.baselines import GreedyHeuristicAgent, RandomAgent
+from agentwars.core.mcts import MCTSAgent
+from agentwars.core.memory import ExperienceMemory
+from agentwars.core.minimax import AlphaBetaAgent
+from agentwars.games.breakthrough import BreakthroughState
+from agentwars.games.connect_k import ConnectKState
+from agentwars.games.dots_and_boxes import DotsAndBoxesState
+from agentwars.games.live_game import LiveGameState
+from agentwars.games.mancala import MancalaState
+from agentwars.games.nim import NimState
+from agentwars.games.othello import OthelloState
+
+MEMORY_PATH = str(REPO_ROOT / "data" / "live_memory.json")
+SHARED_MEMORY = ExperienceMemory(MEMORY_PATH)
+
+GAME_SPECS = {
+    "live3": {"label": "Grid 3x3 (k=3)", "rows": 3, "cols": 3, "factory": lambda: LiveGameState(3, 3, 3)},
+    "live5": {"label": "Grid 5x5 (k=4)", "rows": 5, "cols": 5, "factory": lambda: LiveGameState(5, 5, 4)},
+    "gomoku9": {"label": "Gomoku 9x9 (k=5)", "rows": 9, "cols": 9, "factory": lambda: LiveGameState(9, 9, 5)},
+    "connect4": {"label": "Connect-4 (6x7)", "rows": 6, "cols": 7, "factory": lambda: ConnectKState(6, 7, 4)},
+    "connect7": {"label": "Connect-7 (7x9, k=5)", "rows": 7, "cols": 9, "factory": lambda: ConnectKState(7, 9, 5)},
+    "othello": {"label": "Othello (6x6)", "rows": 6, "cols": 6, "factory": lambda: OthelloState(6)},
+    "breakthrough": {"label": "Breakthrough (6x6 Chess-Lite)", "rows": 6, "cols": 6, "factory": lambda: BreakthroughState(6, 6)},
+    "dotsboxes": {"label": "Dots & Boxes (3x3)", "rows": 4, "cols": 6, "factory": lambda: DotsAndBoxesState(3, 3)},
+    "mancala": {"label": "Mancala (6 pits)", "rows": 2, "cols": 7, "factory": lambda: MancalaState()},
+    "nim": {"label": "Nim Heaps (3,5,7)", "rows": 3, "cols": 7, "factory": lambda: NimState((3, 5, 7))},
+}
+
+
+def _snapshot_board(state: GameState) -> list[int]:
+    if hasattr(state, "board"):
+        return list(getattr(state, "board"))
+    if isinstance(state, DotsAndBoxesState):
+        return list(state.edges)
+    if isinstance(state, MancalaState):
+        return [1 if x > 0 else 0 for x in state.pits]
+    if isinstance(state, NimState):
+        cells: list[int] = []
+        for h in state.heaps:
+            cells.extend([1] * h + [0] * (7 - h))
+        return cells
+    return []
+
+
+def make_agent(kind: str, memory: ExperienceMemory) -> BaseAgent:
+    if kind == "champion":
+        return AlphaBetaAgent(name="ChampionAB", max_depth=10, memory=memory)
+    if kind == "sparring":
+        return AlphaBetaAgent(name="SparringAB-6", max_depth=6)
+    if kind == "mcts":
+        return MCTSAgent(name="MCTS-Bot", seed=17)
+    if kind == "greedy":
+        return GreedyHeuristicAgent(name="Greedy-Bot")
+    return RandomAgent(name="Random-Bot", seed=99)
+
+
+def play_visual_sample(game_key: str, opp_kind: str, time_limit: float) -> dict[str, Any]:
+    spec = GAME_SPECS[game_key]
+    state: GameState = spec["factory"]()
+    champ = make_agent("champion", SHARED_MEMORY)
+    opp = make_agent(opp_kind, SHARED_MEMORY)
+    history = []
+    frames = [{"board": _snapshot_board(state), "player": state.current_player(), "move": None, "ms": 0.0}]
+
+    while not state.is_terminal():
+        p = state.current_player()
+        valid = state.legal_actions()
+        agent = champ if p == 1 else opp
+        t0 = time.perf_counter()
+        move = agent.choose_action(state, valid_actions=valid, time_limit=time_limit)
+        ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        history.append((state.state_key(), move, p))
+        state = state.apply_action(move)
+        frames.append({"board": _snapshot_board(state), "player": p, "move": move, "ms": ms})
+
+    winner = state.winner()
+    champ.on_game_end(history, winner, 1)
+    SHARED_MEMORY.prune_memory(50_000)
+    SHARED_MEMORY.save(MEMORY_PATH)
+    return {
+        "rows": spec["rows"],
+        "cols": spec["cols"],
+        "winner": winner,
+        "moves": len(history),
+        "final_board": _snapshot_board(state),
+        "frames": frames,
+    }
+
+
+def run_competition(game_key: str, opp_kind: str, rounds: int, games_per_round: int, time_limit: float) -> dict[str, Any]:
+    spec = GAME_SPECS[game_key]
+    champ = make_agent("champion", SHARED_MEMORY)
+    opp = make_agent(opp_kind, SHARED_MEMORY)
+
+    round_logs = []
+    for r in range(1, rounds + 1):
+        st = run_arena(
+            spec["factory"],
+            champ,
+            opp,
+            num_games=games_per_round,
+            time_limit=time_limit,
+            learn=True,
+        )
+        SHARED_MEMORY.prune_memory(50_000)
+        SHARED_MEMORY.save(MEMORY_PATH)
+        mistake_count = sum(
+            1
+            for actions in SHARED_MEMORY._table.values()
+            for s in actions.values()
+            if s.wins == 0 and s.draws == 0 and (s.losses >= 3 or (s.losses >= 2 and s.penalty >= 35.0))
+        )
+        round_logs.append(
+            {
+                "round": r,
+                "wins": st.p1_wins,
+                "draws": st.draws,
+                "losses": st.p2_wins,
+                "win_rate": round(st.p1_win_rate * 100.0, 1),
+                "avg_ms": round(st.p1_avg_ms, 2),
+                "max_ms": round(st.p1_max_ms, 2),
+                "learned_states": len(SHARED_MEMORY),
+                "blocked_mistakes": mistake_count,
+            }
+        )
+
+    sample = play_visual_sample(game_key, opp_kind, time_limit)
+    return {
+        "game": game_key,
+        "game_label": spec["label"],
+        "opponent": opp.name,
+        "rounds": round_logs,
+        "sample": sample,
+    }
+
+
+HTML_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AgentWars 2026 — Live Browser Competition Arena</title>
+  <style>
+    :root { --bg:#0b1020; --card:#131b31; --border:#253252; --text:#eef2ff; --muted:#94a3b8; --accent:#38bdf8; --green:#22c55e; --red:#ef4444; --amber:#f59e0b; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); padding:24px; }
+    .wrap { max-width:1100px; margin:0 auto; display:grid; gap:18px; }
+    .header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
+    h1 { margin:0; font-size:22px; }
+    .badge { background:#1e293b; border:1px solid var(--border); padding:6px 12px; border-radius:999px; font-size:13px; color:var(--accent); }
+    .controls { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; display:flex; flex-wrap:wrap; gap:12px; align-items:end; }
+    label { display:flex; flex-direction:column; gap:6px; font-size:12px; color:var(--muted); }
+    select, input, button { background:#0f172a; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font-size:14px; }
+    button { background:var(--accent); color:#04121f; font-weight:700; cursor:pointer; border:none; }
+    button:disabled { opacity:.6; cursor:wait; }
+    .grid { display:grid; grid-template-columns: 1.15fr 0.85fr; gap:18px; }
+    @media (max-width: 820px) { .grid { grid-template-columns:1fr; } }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; margin-top:8px; }
+    th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--border); }
+    th { color:var(--muted); font-weight:600; }
+    .board { display:grid; gap:6px; margin-top:12px; justify-content:center; }
+    .cell { width:44px; height:44px; border-radius:8px; background:#0f172a; border:1px solid var(--border); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:18px; }
+    .p1 { color:var(--accent); background:#0c2742; border-color:var(--accent); }
+    .p2 { color:var(--amber); background:#33220c; border-color:var(--amber); }
+    .status { font-size:13px; color:var(--muted); margin-top:8px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <h1>AgentWars 2026 — Browser Competition Arena</h1>
+    <span class="badge" id="memBadge">Memory: loading...</span>
+  </div>
+
+  <div class="controls">
+    <label>Game
+      <select id="game">
+        <option value="live5">Grid 5x5 (k=4)</option>
+        <option value="gomoku9">Gomoku 9x9 (k=5)</option>
+        <option value="connect4">Connect-4 (6x7)</option>
+        <option value="connect7">Connect-7 (7x9, k=5)</option>
+        <option value="othello">Othello (6x6)</option>
+        <option value="breakthrough">Breakthrough (6x6 Chess-Lite)</option>
+        <option value="dotsboxes">Dots &amp; Boxes (3x3)</option>
+        <option value="mancala">Mancala (6 pits)</option>
+        <option value="nim">Nim Heaps (3,5,7)</option>
+        <option value="live3">Grid 3x3 (k=3)</option>
+      </select>
+    </label>
+    <label>Opponent Bot
+      <select id="opponent">
+        <option value="sparring">SparringAB-6</option>
+        <option value="mcts">MCTS-Bot</option>
+        <option value="greedy">Greedy-Bot</option>
+        <option value="random">Random-Bot</option>
+      </select>
+    </label>
+    <label>Rounds
+      <input id="rounds" type="number" min="1" max="10" value="3" style="width:72px" />
+    </label>
+    <label>Games/Round
+      <input id="games" type="number" min="2" max="20" value="4" style="width:88px" />
+    </label>
+    <label>Budget (s)
+      <input id="budget" type="number" step="0.05" min="0.05" max="3.5" value="0.12" style="width:82px" />
+    </label>
+    <button id="runBtn" onclick="runCompetition()">Run Competition</button>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3 style="margin:0 0 6px">Round-by-Round Performance & Mistake Learning</h3>
+      <div class="status" id="runStatus">Choose a game and click Run Competition.</div>
+      <table>
+        <thead>
+          <tr><th>Round</th><th>W-D-L</th><th>Win%</th><th>Avg ms</th><th>Max ms</th><th>States</th><th>Blocked Mistakes</th></tr>
+        </thead>
+        <tbody id="resultsBody"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h3 style="margin:0 0 6px">Sample Match Final Board</h3>
+      <div class="status" id="boardInfo">No match run yet.</div>
+      <div class="board" id="board"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+async function refreshStatus() {
+  const r = await fetch('/api/status');
+  const d = await r.json();
+  document.getElementById('memBadge').textContent =
+    `Memory: ${d.learned_states} states | ${d.blocked_mistakes} mistakes blocked`;
+}
+
+function renderBoard(sample) {
+  const el = document.getElementById('board');
+  el.style.gridTemplateColumns = `repeat(${sample.cols}, 44px)`;
+  el.innerHTML = '';
+  for (const v of sample.final_board) {
+    const c = document.createElement('div');
+    c.className = 'cell' + (v === 1 ? ' p1' : v === -1 ? ' p2' : '');
+    c.textContent = v === 1 ? 'X' : v === -1 ? 'O' : '';
+    el.appendChild(c);
+  }
+  const w = sample.winner === 1 ? 'ChampionAB Won' : sample.winner === -1 ? 'Opponent Won' : 'Draw';
+  document.getElementById('boardInfo').textContent = `${w} in ${sample.moves} moves`;
+}
+
+async function runCompetition() {
+  const btn = document.getElementById('runBtn');
+  btn.disabled = true;
+  document.getElementById('runStatus').textContent = 'Running multi-round competition...';
+  try {
+    const payload = {
+      game: document.getElementById('game').value,
+      opponent: document.getElementById('opponent').value,
+      rounds: Number(document.getElementById('rounds').value),
+      games: Number(document.getElementById('games').value),
+      time_limit: Number(document.getElementById('budget').value),
+    };
+    const res = await fetch('/api/compete', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    const tbody = document.getElementById('resultsBody');
+    tbody.innerHTML = '';
+    for (const row of data.rounds) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>#${row.round}</td><td>${row.wins}-${row.draws}-${row.losses}</td><td>${row.win_rate}%</td><td>${row.avg_ms}</td><td>${row.max_ms}</td><td>${row.learned_states}</td><td>${row.blocked_mistakes}</td>`;
+      tbody.appendChild(tr);
+    }
+    document.getElementById('runStatus').textContent =
+      `Completed ${data.game_label} vs ${data.opponent} (${data.rounds.length} rounds).`;
+    renderBoard(data.sample);
+    await refreshStatus();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+refreshStatus();
+</script>
+</body>
+</html>
+"""
+
+
+class ArenaHandler(BaseHTTPRequestHandler):
+    def _send_json(self, payload: Any, status: int = 200) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        if self.path == "/" or self.path.startswith("/?"):
+            raw = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        elif self.path == "/api/status":
+            mistake_count = sum(
+                1
+                for actions in SHARED_MEMORY._table.values()
+                for s in actions.values()
+                if s.wins == 0 and s.draws == 0 and (s.losses >= 3 or (s.losses >= 2 and s.penalty >= 35.0))
+            )
+            self._send_json(
+                {
+                    "learned_states": len(SHARED_MEMORY),
+                    "blocked_mistakes": mistake_count,
+                }
+            )
+        else:
+            self._send_json({"error": "not found"}, status=404)
+
+    def do_POST(self) -> None:
+        if self.path == "/api/compete":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            res = run_competition(
+                game_key=body.get("game", "live5"),
+                opp_kind=body.get("opponent", "sparring"),
+                rounds=min(10, max(1, int(body.get("rounds", 3)))),
+                games_per_round=min(20, max(2, int(body.get("games", 4)))),
+                time_limit=min(3.5, max(0.05, float(body.get("time_limit", 0.12)))),
+            )
+            self._send_json(res)
+        else:
+            self._send_json({"error": "not found"}, status=404)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run AgentWars browser competition server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    server = ThreadingHTTPServer((args.host, args.port), ArenaHandler)
+    print(f"AgentWars Browser Arena listening on http://{args.host}:{args.port}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

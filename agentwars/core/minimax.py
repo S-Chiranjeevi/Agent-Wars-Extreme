@@ -5,9 +5,11 @@ from __future__ import annotations
 from itertools import islice
 import math
 import time
+from collections import OrderedDict
 from typing import Any, Hashable, Optional
 
 from agentwars.core.base import BaseAgent, GameState
+from agentwars.core.metrics import SearchMetrics
 from agentwars.core.memory import ExperienceMemory
 
 EXACT = 0
@@ -37,15 +39,28 @@ class AlphaBetaAgent(BaseAgent):
         self.memory = memory if memory is not None else ExperienceMemory()
 
         # Transposition table: key -> (depth, flag, value, best_action)
-        self._tt: dict[Hashable, tuple[int, int, float, Any]] = {}
+        self._tt: OrderedDict[Hashable, tuple[int, int, float, Any]] = OrderedDict()
         # Killer moves per ply: ply -> [action1, action2]
         self._killers: dict[int, list[Any]] = {}
-        # History heuristic: action_repr -> score
+        # History heuristic: action_repr -> score (aged between moves)
         self._history: dict[str, int] = {}
+        # Countermove heuristic: prev_action_repr -> refutation action
+        self._countermoves: dict[str, Any] = {}
 
         self._nodes = 0
         self._deadline = 0.0
         self._root_player = 1
+        self.last_search = SearchMetrics(engine="alpha-beta")
+
+    def _record_search(self, started: float, completed_depth: int) -> None:
+        elapsed = time.perf_counter() - started
+        self.last_search = SearchMetrics(
+            engine="alpha-beta",
+            nodes=self._nodes,
+            completed_depth=completed_depth,
+            iterations=completed_depth,
+            elapsed_seconds=elapsed,
+        )
 
     def choose_action(
         self,
@@ -53,16 +68,19 @@ class AlphaBetaAgent(BaseAgent):
         valid_actions: Optional[list[Any]] = None,
         time_limit: float = 3.5,
     ) -> Any:
+        start = time.perf_counter()
+        self._nodes = 0
+        completed_depth = 0
         actions = list(valid_actions) if valid_actions is not None else state.legal_actions()
         if not actions:
             raise ValueError("No valid actions available")
         if len(actions) == 1:
+            self._record_search(start, completed_depth)
             return actions[0]
 
-        start = time.perf_counter()
-        budget = max(0.0, time_limit - 0.05)
+        safety_buffer = min(0.15, max(0.05, time_limit * 0.05))
+        budget = max(0.0, time_limit - safety_buffer)
         self._deadline = start + budget
-        self._nodes = 0
         self._root_player = state.current_player()
 
         ordered = state.order_actions(actions)
@@ -71,12 +89,14 @@ class AlphaBetaAgent(BaseAgent):
         # 1. Instant 1-ply win check (<1ms)
         for act in ordered:
             if time.perf_counter() >= self._deadline:
+                self._record_search(start, completed_depth)
                 return ordered[0]
             nxt = state.apply_action(act)
             if nxt.is_terminal() and nxt.winner() == self._root_player:
+                self._record_search(start, completed_depth)
                 return act
 
-        # 2. Avoid known fatal mistakes from previous games if safe alternatives exist
+        # 2. Avoid known repeated mistakes when safe alternatives are available.
         safe_actions = [
             a for a in ordered if not self.memory.is_known_mistake(root_key, a)
         ]
@@ -85,30 +105,39 @@ class AlphaBetaAgent(BaseAgent):
         # 3. Root forced-defense filter: eliminate moves that allow opponent
         #    an immediate 1-ply win on the very next turn (when safe moves exist).
         non_losing: list[Any] = []
-        for act in candidate_actions:
-            if time.perf_counter() >= self._deadline:
-                break
-            nxt = state.apply_action(act)
-            if nxt.is_terminal():
-                non_losing.append(act)
-                continue
-            opp = nxt.current_player()
-            if opp == self._root_player:
-                non_losing.append(act)
-                continue
-            opp_wins = False
-            for opp_act in nxt.order_actions(nxt.legal_actions()):
+        threat_probe = getattr(state, "has_immediate_winning_move", None)
+        if callable(threat_probe) and not threat_probe(-self._root_player):
+            # No opponent line can become an immediate threat after our move,
+            # so avoid a quadratic defense scan on large open boards.
+            non_losing = candidate_actions
+        else:
+            for act in candidate_actions:
                 if time.perf_counter() >= self._deadline:
                     break
-                after_opp = nxt.apply_action(opp_act)
-                if after_opp.is_terminal() and after_opp.winner() == opp:
-                    opp_wins = True
-                    break
-            if not opp_wins:
-                non_losing.append(act)
+                nxt = state.apply_action(act)
+                if nxt.is_terminal():
+                    non_losing.append(act)
+                    continue
+                opp = nxt.current_player()
+                if opp == self._root_player:
+                    non_losing.append(act)
+                    continue
+                opp_wins = False
+                for opp_act in nxt.order_actions(nxt.legal_actions()):
+                    if time.perf_counter() >= self._deadline:
+                        break
+                    after_opp = nxt.apply_action(opp_act)
+                    if after_opp.is_terminal() and after_opp.winner() == opp:
+                        opp_wins = True
+                        break
+                if not opp_wins:
+                    non_losing.append(act)
 
-        search_actions = non_losing if non_losing else candidate_actions
+        search_actions = non_losing if non_losing else (
+            ordered if safe_actions else candidate_actions
+        )
         if len(search_actions) == 1:
+            self._record_search(start, completed_depth)
             return search_actions[0]
         # Prioritize proven winning opening moves from ExperienceMemory
         search_actions = sorted(
@@ -121,6 +150,11 @@ class AlphaBetaAgent(BaseAgent):
         best_score = -math.inf
 
         self._killers.clear()
+        if self._history:
+            for k in list(self._history.keys()):
+                self._history[k] >>= 1
+                if self._history[k] == 0:
+                    del self._history[k]
 
         # 4. Iterative deepening (skip tight aspiration on shallow depths <= 4)
         previous_score: Optional[float] = None
@@ -147,6 +181,7 @@ class AlphaBetaAgent(BaseAgent):
                 best_action = cur_best_act
                 best_score = cur_best_val
                 previous_score = cur_best_val
+                completed_depth = depth
                 # Re-order root actions so PV move is searched first next iteration
                 if best_action in search_actions:
                     search_actions = [best_action] + [
@@ -158,6 +193,7 @@ class AlphaBetaAgent(BaseAgent):
             except _SearchTimeout:
                 break
 
+        self._record_search(start, completed_depth)
         return best_action
 
     def _store_tt(
@@ -174,9 +210,10 @@ class AlphaBetaAgent(BaseAgent):
         if old_entry is not None:
             if depth >= old_entry[0]:
                 self._tt[key] = (depth, flag, value, best_act)
+            self._tt.move_to_end(key)
             return
         if len(self._tt) >= self.tt_capacity:
-            # Depth-preferred eviction: evict shallowest among a bounded window of oldest entries
+            # Depth-preferred eviction among the least recently used entries.
             victim_key = min(
                 islice(self._tt.keys(), 16),
                 key=lambda k: self._tt[k][0],
@@ -192,10 +229,11 @@ class AlphaBetaAgent(BaseAgent):
         alpha: float,
         beta: float,
         ply: int,
+        prev_action: Any = None,
     ) -> float:
         if same_player:
-            return self._negamax(nxt, depth, alpha, beta, ply)
-        return -self._negamax(nxt, depth, -beta, -alpha, ply)
+            return self._negamax(nxt, depth, alpha, beta, ply, prev_action)
+        return -self._negamax(nxt, depth, -beta, -alpha, ply, prev_action)
 
     def _quiescence(
         self,
@@ -308,9 +346,9 @@ class AlphaBetaAgent(BaseAgent):
                 if alpha < val < beta:
                     val = -self._negamax(nxt, depth - 1, -beta, -alpha, 1)
 
-            # Tie-break & opening-book bias only inside valid window
+            # Pure tie-breaker bias only inside valid window (never overrides real eval delta)
             if alpha_orig < val < beta_orig:
-                val += self.memory.get_bias(root_key, act) * 0.01
+                val += self.memory.get_bias(root_key, act) * 0.0001
 
             if val > best_val:
                 best_val = val
@@ -337,9 +375,10 @@ class AlphaBetaAgent(BaseAgent):
         alpha: float,
         beta: float,
         ply: int,
+        prev_action: Any = None,
     ) -> float:
         self._nodes += 1
-        if (self._nodes & 255) == 0:
+        if (self._nodes & 63) == 0:
             self._check_time()
 
         player = state.current_player()
@@ -361,6 +400,7 @@ class AlphaBetaAgent(BaseAgent):
         tt_entry = self._tt.get(key)
         tt_move = None
         if tt_entry is not None:
+            self._tt.move_to_end(key)
             tt_depth, tt_flag, tt_val, tt_move = tt_entry
             if tt_depth >= depth:
                 if tt_flag == EXACT:
@@ -372,7 +412,7 @@ class AlphaBetaAgent(BaseAgent):
                 if alpha >= beta:
                     return tt_val
 
-        actions = self._order_moves(state, state.legal_actions(), tt_move, ply)
+        actions = self._order_moves(state, state.legal_actions(), tt_move, ply, prev_action)
         if not actions:
             return state.evaluate(player)
 
@@ -384,17 +424,25 @@ class AlphaBetaAgent(BaseAgent):
             nxt = state.apply_action(act)
             same_player = nxt.current_player() == player
             if index == 0:
-                val = self._search_child(nxt, same_player, depth - 1, alpha, beta, ply + 1)
+                val = self._search_child(
+                    nxt, same_player, depth - 1, alpha, beta, ply + 1, act
+                )
             else:
                 is_quiet = (tt_move is None or act != tt_move) and (act not in killers)
                 use_lmr = depth >= 3 and index >= 4 and is_quiet
                 search_depth = depth - 2 if use_lmr else depth - 1
                 null_beta = min(beta, math.nextafter(alpha, math.inf))
-                val = self._search_child(nxt, same_player, search_depth, alpha, null_beta, ply + 1)
+                val = self._search_child(
+                    nxt, same_player, search_depth, alpha, null_beta, ply + 1, act
+                )
                 if use_lmr and val > alpha:
-                    val = self._search_child(nxt, same_player, depth - 1, alpha, null_beta, ply + 1)
+                    val = self._search_child(
+                        nxt, same_player, depth - 1, alpha, null_beta, ply + 1, act
+                    )
                 if alpha < val < beta:
-                    val = self._search_child(nxt, same_player, depth - 1, alpha, beta, ply + 1)
+                    val = self._search_child(
+                        nxt, same_player, depth - 1, alpha, beta, ply + 1, act
+                    )
 
             if val > best_val:
                 best_val = val
@@ -404,6 +452,8 @@ class AlphaBetaAgent(BaseAgent):
             if alpha >= beta:
                 self._record_killer(ply, act)
                 self._record_history(act, depth)
+                if prev_action is not None:
+                    self._countermoves[repr(prev_action)] = act
                 break
 
         if best_val <= alpha_orig:
@@ -422,18 +472,23 @@ class AlphaBetaAgent(BaseAgent):
         actions: list[Any],
         tt_move: Any,
         ply: int,
+        prev_action: Any = None,
     ) -> list[Any]:
         ordered = state.order_actions(actions)
         killers = self._killers.get(ply, ())
+        counter = self._countermoves.get(repr(prev_action)) if prev_action is not None else None
         history = self._history
         tt_moves: list[Any] = []
         killer_moves: list[Any] = []
+        counter_moves: list[Any] = []
         remaining: list[Any] = []
         for action in ordered:
             if tt_move is not None and action == tt_move:
                 tt_moves.append(action)
             elif action in killers:
                 killer_moves.append(action)
+            elif counter is not None and action == counter:
+                counter_moves.append(action)
             else:
                 remaining.append(action)
 
@@ -441,7 +496,7 @@ class AlphaBetaAgent(BaseAgent):
             remaining.sort(
                 key=lambda action: history.get(repr(action), 0), reverse=True
             )
-        return tt_moves + killer_moves + remaining
+        return tt_moves + killer_moves + counter_moves + remaining
 
     def _record_killer(self, ply: int, action: Any) -> None:
         slots = self._killers.setdefault(ply, [])

@@ -1,0 +1,198 @@
+"""Zero-allocation tactical threat-pattern & fork-geometry evaluator for LiveGameState."""
+
+from __future__ import annotations
+
+from typing import Sequence
+
+# Module-level generation-stamped scratch buffers for zero-allocation fork counting.
+_BUF_CAP = 512
+_STAMP = [0] * _BUF_CAP
+_OWN_HITS = [0] * _BUF_CAP
+_OPP_HITS = [0] * _BUF_CAP
+_GEN = 0
+
+
+def _ensure_buffers(n: int) -> None:
+    global _BUF_CAP, _STAMP, _OWN_HITS, _OPP_HITS
+    if n > _BUF_CAP:
+        _BUF_CAP = n
+        _STAMP = [0] * n
+        _OWN_HITS = [0] * n
+        _OPP_HITS = [0] * n
+
+
+def evaluate_live_board(
+    board: Sequence[int],
+    rows: int,
+    cols: int,
+    win_k: int,
+    player: int,
+    windows: Sequence[Sequence[int]],
+) -> float:
+    """Evaluate a grid board from ``player``'s perspective in O(len(windows) * win_k).
+
+    Features:
+    - Open-ended threats (``_XX_``) scored substantially higher than half-blocked
+      threats (``OXX_`` / edge-adjacent).
+    - Split threats (``XX_X`` / ``X_XX``) detected and rewarded.
+    - Multi-window fork intersections tracked via generation-stamped scratch buffers
+      with zero heap allocations per call.
+    - Active-player tempo bonus.
+    """
+    global _GEN
+    n = rows * cols
+    if n > _BUF_CAP:
+        _ensure_buffers(n)
+
+    _GEN += 1
+    gen = _GEN
+    if gen >= 1_000_000_000:
+        _STAMP[:] = [0] * _BUF_CAP
+        _GEN = 1
+        gen = 1
+
+    stamp = _STAMP
+    own_hits = _OWN_HITS
+    opp_hits = _OPP_HITS
+
+    opp = -player
+    k = win_k
+    k_minus_1 = k - 1
+    k_minus_2 = k - 2
+
+    score = 12.0  # Tempo bonus for `player` (side to move)
+    own_threats = 0
+    opp_threats = 0
+    own_forks = 0
+    opp_forks = 0
+
+    # Fast center-column bias
+    center_col = cols >> 1
+    for r in range(rows):
+        c_cell = board[r * cols + center_col]
+        if c_cell == player:
+            score += 3.5
+        elif c_cell == opp:
+            score -= 3.5
+
+    for win in windows:
+        mine = 0
+        theirs = 0
+        e1 = -1
+        e2 = -1
+        for idx in win:
+            cell = board[idx]
+            if cell == player:
+                mine += 1
+            elif cell == opp:
+                theirs += 1
+            else:
+                if e1 == -1:
+                    e1 = idx
+                else:
+                    e2 = idx
+
+        if theirs == 0:
+            if mine == 0:
+                continue
+            if mine == k:
+                return 1_000_000.0
+            if mine == k_minus_1:
+                own_threats += 1
+                # Split threat (e.g. XX_X) when the single gap is interior
+                if e1 != win[0] and e1 != win[k_minus_1]:
+                    score += 145.0
+                else:
+                    score += 115.0
+                if stamp[e1] != gen:
+                    stamp[e1] = gen
+                    own_hits[e1] = 1
+                    opp_hits[e1] = 0
+                else:
+                    own_hits[e1] += 1
+                    if own_hits[e1] == 2:
+                        own_forks += 1
+            elif mine == k_minus_2 and k_minus_2 >= 1:
+                # Open-ended (_XX_) vs half-blocked/edge (XX__)
+                if board[win[0]] == 0 and board[win[k_minus_1]] == 0:
+                    score += 48.0
+                else:
+                    score += 16.0
+                if e1 != -1:
+                    if stamp[e1] != gen:
+                        stamp[e1] = gen
+                        own_hits[e1] = 1
+                        opp_hits[e1] = 0
+                    else:
+                        own_hits[e1] += 1
+                        if own_hits[e1] == 2:
+                            own_forks += 1
+                if e2 != -1:
+                    if stamp[e2] != gen:
+                        stamp[e2] = gen
+                        own_hits[e2] = 1
+                        opp_hits[e2] = 0
+                    else:
+                        own_hits[e2] += 1
+                        if own_hits[e2] == 2:
+                            own_forks += 1
+            else:
+                score += 2.5 * mine
+        elif mine == 0:
+            if theirs == k:
+                return -1_000_000.0
+            if theirs == k_minus_1:
+                opp_threats += 1
+                if e1 != win[0] and e1 != win[k_minus_1]:
+                    score -= 175.0
+                else:
+                    score -= 140.0
+                if stamp[e1] != gen:
+                    stamp[e1] = gen
+                    own_hits[e1] = 0
+                    opp_hits[e1] = 1
+                else:
+                    opp_hits[e1] += 1
+                    if opp_hits[e1] == 2:
+                        opp_forks += 1
+            elif theirs == k_minus_2 and k_minus_2 >= 1:
+                if board[win[0]] == 0 and board[win[k_minus_1]] == 0:
+                    score -= 58.0
+                else:
+                    score -= 19.5
+                if e1 != -1:
+                    if stamp[e1] != gen:
+                        stamp[e1] = gen
+                        own_hits[e1] = 0
+                        opp_hits[e1] = 1
+                    else:
+                        opp_hits[e1] += 1
+                        if opp_hits[e1] == 2:
+                            opp_forks += 1
+                if e2 != -1:
+                    if stamp[e2] != gen:
+                        stamp[e2] = gen
+                        own_hits[e2] = 0
+                        opp_hits[e2] = 1
+                    else:
+                        opp_hits[e2] += 1
+                        if opp_hits[e2] == 2:
+                            opp_forks += 1
+            else:
+                score -= 3.0 * theirs
+
+    if own_threats:
+        # Active player with an immediate threat has decisive tempo
+        score += 260.0 * own_threats
+    if opp_threats >= 2:
+        # Double threat against us is nearly fatal
+        score -= 420.0 * opp_threats
+    elif opp_threats == 1:
+        score -= 150.0
+
+    if own_forks:
+        score += 85.0 * own_forks
+    if opp_forks:
+        score -= 100.0 * opp_forks
+
+    return score
