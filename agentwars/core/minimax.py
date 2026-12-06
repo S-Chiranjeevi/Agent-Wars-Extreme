@@ -177,9 +177,14 @@ class AlphaBetaAgent(BaseAgent):
                 if self._history[k] == 0:
                     del self._history[k]
 
-        # 4. Iterative deepening (skip tight aspiration on shallow depths <= 4)
+        # 4. Iterative deepening with endgame solver extension & half-budget guard
+        effective_max_depth = (
+            max(self.max_depth, 24)
+            if (self.max_depth >= 6 and len(search_actions) <= 6)
+            else self.max_depth
+        )
         previous_score: Optional[float] = None
-        for depth in range(1, self.max_depth + 1):
+        for depth in range(1, effective_max_depth + 1):
             if time.perf_counter() >= self._deadline:
                 break
             try:
@@ -208,8 +213,10 @@ class AlphaBetaAgent(BaseAgent):
                     search_actions = [best_action] + [
                         a for a in search_actions if a != best_action
                     ]
-                # Stop early if a forced win is found
+                # Stop early if a forced win is found or budget > 60% consumed on non-endgames
                 if best_score >= WIN_SCORE - 1000:
+                    break
+                if depth >= 4 and len(search_actions) > 6 and (time.perf_counter() - start) > budget * 0.60:
                     break
             except _SearchTimeout:
                 break
@@ -279,9 +286,6 @@ class AlphaBetaAgent(BaseAgent):
             return -WIN_SCORE + ply
 
         stand_pat = state.evaluate(player)
-        if q_depth <= 0:
-            return stand_pat
-
         actions = state.order_actions(state.legal_actions())
         if not actions:
             return stand_pat
@@ -293,45 +297,51 @@ class AlphaBetaAgent(BaseAgent):
             if nxt.is_terminal() and nxt.winner() == player:
                 return WIN_SCORE - (ply + 1)
 
-        if stand_pat >= beta:
-            return stand_pat
-
-        # 2. Detect opponent 1-ply winning threats and extend on forced blocking moves
-        threat_moves: list[Any] = []
-        seen_threats: set[Any] = set()
-        for probe in actions[:2]:
-            self._check_time()
-            nxt = state.apply_action(probe)
-            if nxt.is_terminal() or nxt.current_player() == player:
-                continue
-            opp = nxt.current_player()
-            for opp_act in nxt.order_actions(nxt.legal_actions()):
+        # A threatened position is not quiet: never accept stand-pat or a
+        # beta cutoff until we have searched every move that actually removes
+        # the opponent's immediate win.  Earlier code inferred a block from
+        # the opponent's winning action after probing only the first two
+        # ordered moves; that can miss multi-threat defenses and is wrong for
+        # games where actions do not map directly between players.
+        threat_probe = getattr(state, "has_immediate_winning_move", None)
+        if callable(threat_probe) and threat_probe(-player):
+            defenses: list[Any] = []
+            for act in actions:
                 self._check_time()
-                after_opp = nxt.apply_action(opp_act)
-                if after_opp.is_terminal() and after_opp.winner() == opp:
-                    if opp_act in actions and opp_act not in seen_threats:
-                        seen_threats.add(opp_act)
-                        threat_moves.append(opp_act)
+                nxt = state.apply_action(act)
+                if nxt.is_terminal():
+                    if nxt.winner() != -player:
+                        defenses.append(act)
+                    continue
+                if nxt.current_player() == player:
+                    defenses.append(act)
+                    continue
+                next_threat_probe = getattr(nxt, "has_immediate_winning_move", None)
+                if not callable(next_threat_probe) or not next_threat_probe(nxt.current_player()):
+                    defenses.append(act)
+
+            if not defenses:
+                return -WIN_SCORE + ply + 2
+
+            best_val = -math.inf
+            for act in defenses:
+                self._check_time()
+                nxt = state.apply_action(act)
+                if nxt.current_player() == player:
+                    val = self._quiescence(nxt, alpha, beta, ply + 1, q_depth - 1)
+                else:
+                    val = -self._quiescence(nxt, -beta, -alpha, ply + 1, q_depth - 1)
+                if val > best_val:
+                    best_val = val
+                if val > alpha:
+                    alpha = val
+                if alpha >= beta:
                     break
+            return best_val
 
-        if not threat_moves:
-            return stand_pat
-
-        best_val = -math.inf
-        for block_act in threat_moves:
-            self._check_time()
-            nxt = state.apply_action(block_act)
-            if nxt.current_player() == player:
-                val = self._quiescence(nxt, alpha, beta, ply + 1, q_depth - 1)
-            else:
-                val = -self._quiescence(nxt, -beta, -alpha, ply + 1, q_depth - 1)
-            if val > best_val:
-                best_val = val
-            if val > alpha:
-                alpha = val
-            if alpha >= beta:
-                break
-        return best_val
+        # No forcing tactical continuation was found, so the position is
+        # quiet and stand-pat is the quiescence value.
+        return stand_pat
 
     def _search_root(
         self,

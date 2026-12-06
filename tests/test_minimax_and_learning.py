@@ -11,6 +11,7 @@ from agentwars.core.memory import ExperienceMemory
 from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.grid_k import GridKState
+from agentwars.games.live_game import LiveGameState
 
 
 def test_immediate_win_and_block_tictactoe():
@@ -33,6 +34,44 @@ def test_immediate_win_and_block_tictactoe():
     )
     s_block = GridKState(3, 3, 3, board=block_board, player=1, moves_played=4)
     assert agent.choose_action(s_block, time_limit=1.0) == 5
+
+
+def test_quiescence_searches_the_only_real_immediate_threat_block():
+    agent = AlphaBetaAgent(max_depth=1)
+    state = LiveGameState(
+        rows=3,
+        cols=3,
+        win_k=3,
+        board=(-1, -1, 0, 1, 0, 0, 0, 0, 0),
+        player=1,
+        moves_played=3,
+    )
+    agent._deadline = time.perf_counter() + 1.0
+
+    score = agent._quiescence(state, float("-inf"), float("inf"), ply=0, q_depth=0)
+
+    blocked = state.apply_action(2)
+    expected = -agent._quiescence(
+        blocked, float("-inf"), float("inf"), ply=1, q_depth=-1
+    )
+    assert score == expected
+
+
+def test_quiescence_recognizes_unblockable_double_threat_as_forced_loss():
+    agent = AlphaBetaAgent(max_depth=1)
+    state = LiveGameState(
+        rows=3,
+        cols=3,
+        win_k=3,
+        board=(-1, -1, 0, -1, -1, 0, 1, 0, 0),
+        player=1,
+        moves_played=5,
+    )
+    agent._deadline = time.perf_counter() + 1.0
+
+    score = agent._quiescence(state, float("-inf"), float("inf"), ply=0, q_depth=0)
+
+    assert score == -1_000_000.0 + 2
 
 
 def test_alphabeta_never_exceeds_time_limit():
