@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from dataclasses import dataclass
@@ -247,6 +248,52 @@ class ExperienceMemory:
         if stats.losses >= 3 and stats.win_rate() < 0.25:
             return True
         return False
+
+    def suggest_book_move(
+        self,
+        state_key: Hashable,
+        legal_actions: list[Any],
+        min_visits: int = 3,
+        min_win_rate: float = 0.55,
+    ) -> Optional[Any]:
+        """Return a proven opening book move in <1ms using UCB scoring, or None."""
+        if not legal_actions:
+            return None
+
+        c_key0, _ = self.canonicalize(state_key, legal_actions[0])
+        state_map = self._table.get(self._k(c_key0))
+        if not state_map:
+            return None
+
+        total_visits = max(1, sum(st.visits for st in state_map.values()))
+        log_total = math.log(total_visits)
+
+        best_action: Optional[Any] = None
+        best_score = -math.inf
+
+        for act in legal_actions:
+            _, c_act = self.canonicalize(state_key, act)
+            stats = state_map.get(self._a(c_act))
+            if stats is None:
+                continue
+            if stats.visits < min_visits:
+                continue
+            wr = stats.win_rate()
+            if wr < min_win_rate:
+                continue
+            if stats.penalty >= 15.0 or (stats.losses >= 2 and stats.wins == 0):
+                continue
+
+            ucb_score = (
+                wr
+                + 0.25 * math.sqrt(log_total / stats.visits)
+                + stats.opening_bonus * 0.01
+            )
+            if ucb_score > best_score:
+                best_score = ucb_score
+                best_action = act
+
+        return best_action
 
     def record_game(
         self,
