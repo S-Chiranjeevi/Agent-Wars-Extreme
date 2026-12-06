@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
+from threading import local
 from typing import Sequence
 
-# Module-level generation-stamped scratch buffers for zero-allocation fork counting.
-_BUF_CAP = 512
-_STAMP = [0] * _BUF_CAP
-_OWN_HITS = [0] * _BUF_CAP
-_OPP_HITS = [0] * _BUF_CAP
-_GEN = 0
+# Per-thread generation-stamped scratch buffers keep fork counting allocation
+# free after warmup without allowing concurrent searches to corrupt one another.
+_SCRATCH = local()
 
 
-def _ensure_buffers(n: int) -> None:
-    global _BUF_CAP, _STAMP, _OWN_HITS, _OPP_HITS
-    if n > _BUF_CAP:
-        _BUF_CAP = n
-        _STAMP = [0] * n
-        _OWN_HITS = [0] * n
-        _OPP_HITS = [0] * n
+class _ScratchBuffers:
+    __slots__ = ("capacity", "stamp", "own_hits", "opp_hits", "generation")
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.stamp = [0] * capacity
+        self.own_hits = [0] * capacity
+        self.opp_hits = [0] * capacity
+        self.generation = 0
 
 
 def evaluate_live_board(
@@ -39,21 +39,22 @@ def evaluate_live_board(
       with zero heap allocations per call.
     - Active-player tempo bonus.
     """
-    global _GEN
     n = rows * cols
-    if n > _BUF_CAP:
-        _ensure_buffers(n)
+    scratch = getattr(_SCRATCH, "buffers", None)
+    if scratch is None or n > scratch.capacity:
+        capacity = max(512, n)
+        scratch = _ScratchBuffers(capacity)
+        _SCRATCH.buffers = scratch
 
-    _GEN += 1
-    gen = _GEN
+    capacity = scratch.capacity
+    stamp = scratch.stamp
+    own_hits = scratch.own_hits
+    opp_hits = scratch.opp_hits
+    gen = scratch.generation + 1
     if gen >= 1_000_000_000:
-        _STAMP[:] = [0] * _BUF_CAP
-        _GEN = 1
+        stamp[:] = [0] * capacity
         gen = 1
-
-    stamp = _STAMP
-    own_hits = _OWN_HITS
-    opp_hits = _OPP_HITS
+    scratch.generation = gen
 
     opp = -player
     k = win_k
@@ -86,11 +87,10 @@ def evaluate_live_board(
                 mine += 1
             elif cell == opp:
                 theirs += 1
+            elif e1 == -1:
+                e1 = idx
             else:
-                if e1 == -1:
-                    e1 = idx
-                else:
-                    e2 = idx
+                e2 = idx
 
         if theirs == 0:
             if mine == 0:
