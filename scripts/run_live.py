@@ -20,9 +20,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from agentwars.core.hybrid import HybridPortfolioAgent
+from agentwars.core.baselines import GreedyHeuristicAgent
 from agentwars.core.memory import ExperienceMemory
 from agentwars.games.connect_k import ConnectKState
+from agentwars.games.live_game import LiveGameState
 from agentwars.sdk_adapter import CompetitionRunner
+
+TRAINED_BOOK_PATH = REPO_ROOT / "agentwars" / "data" / "trained_book.json"
 
 
 def load_env_file(env_path: Optional[Path] = None) -> dict[str, str]:
@@ -98,17 +102,31 @@ def default_parse_state(raw_state: Any) -> ConnectKState:
 def build_runner(
     time_limit: float = 3.4,
     memory_path: Optional[str] = None,
+    book_path: Optional[str | Path] = None,
+    match_log_dir: Optional[str | Path] = None,
 ) -> CompetitionRunner:
-    """Construct the competition runner backed by ExperienceMemory + AlphaBetaAgent."""
+    """Construct the competition runner backed by ExperienceMemory + HybridPortfolioAgent."""
     mem_file = memory_path or str(REPO_ROOT / "data" / "live_memory.json")
-    memory = ExperienceMemory(mem_file)
-    agent = HybridPortfolioAgent(name="LiveHybridChampion", max_depth=12, memory=memory)
-    return CompetitionRunner(
+    curated_book = Path(book_path) if book_path is not None else TRAINED_BOOK_PATH
+    log_dir = match_log_dir if match_log_dir is not None else (REPO_ROOT / "data" / "match_logs")
+
+    runner = CompetitionRunner(
         parser=default_parse_state,
-        agent=agent,
         memory_path=mem_file,
         time_limit=time_limit,
+        match_log_dir=log_dir,
     )
+    if not os.path.exists(mem_file) and curated_book.exists():
+        runner.memory.load(str(curated_book))
+        logging.getLogger("agentwars.live").info(
+            "Loaded curated opening book | path=%s | entries=%d",
+            curated_book,
+            len(runner.memory),
+        )
+    runner.agent = HybridPortfolioAgent(
+        name="LiveHybridChampion", max_depth=12, memory=runner.memory
+    )
+    return runner
 
 
 def run_dry_run(time_limit: float = 0.25) -> Any:
@@ -117,12 +135,66 @@ def run_dry_run(time_limit: float = 0.25) -> Any:
     runner = build_runner(time_limit=time_limit)
     try:
         runner.reset_match(my_player=1)
-        sample_state = {"board": [0] * 42, "heights": [0] * 7, "player": 1}
+        sample_state = {"rows": 3, "cols": 3, "win_k": 3, "board": [0] * 9, "player": 1}
         valid = [0, 1, 2, 3, 4, 5, 6]
         move = runner.play(sample_state, valid)
         runner.finish_match(winner=1)
         log.info("Dry-run succeeded | chosen_move=%r", move)
         return move
+    finally:
+        runner.close()
+
+
+def run_mock_server(
+    time_limit: float = 0.25,
+    memory_path: Optional[str] = None,
+    match_log_dir: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Multi-turn local mock-server smoke test against GreedyHeuristicAgent."""
+    log = configure_logging()
+    runner = build_runner(
+        time_limit=time_limit,
+        memory_path=memory_path,
+        match_log_dir=match_log_dir,
+    )
+    opp = GreedyHeuristicAgent(name="MockServerOpponent")
+    state = LiveGameState(rows=5, cols=5, win_k=4)
+    turns = 0
+    try:
+        runner.reset_match(my_player=1)
+        while not state.is_terminal():
+            if state.current_player() == 1:
+                raw_state = {
+                    "rows": state.rows,
+                    "cols": state.cols,
+                    "win_k": state.win_k,
+                    "board": list(state.board),
+                    "player": 1,
+                    "moves_played": state.moves_played,
+                    "last_move": state.last_move,
+                    "consecutive_passes": state.consecutive_passes,
+                }
+                action = runner.play(raw_state, valid_actions=state.legal_actions())
+            else:
+                action = opp.choose_action(state, time_limit=time_limit)
+            state = state.apply_action(action)
+            turns += 1
+
+        winner = state.winner()
+        runner.finish_match(winner=winner)
+        log.info(
+            "Mock-server match complete | winner=%s | turns=%d | log=%s",
+            winner,
+            turns,
+            runner.last_match_log_path,
+        )
+        return {
+            "winner": winner,
+            "turns": turns,
+            "match_log": str(runner.last_match_log_path)
+            if runner.last_match_log_path is not None
+            else None,
+        }
     finally:
         runner.close()
 
@@ -160,9 +232,16 @@ def main() -> None:
         action="store_true",
         help="Run a local match lifecycle check without connecting to the live server",
     )
+    parser.add_argument(
+        "--mock-server",
+        action="store_true",
+        help="Run a full multi-turn local mock-server match and verify JSONL logging",
+    )
     args = parser.parse_args()
     if args.dry_run:
         run_dry_run()
+    elif args.mock_server:
+        run_mock_server()
     else:
         run_live()
 
