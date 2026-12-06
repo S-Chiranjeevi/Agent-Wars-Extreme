@@ -67,3 +67,40 @@ def test_mcts_respects_time_limit_on_connect7():
     elapsed = time.perf_counter() - t0
     assert action in state.legal_actions()
     assert elapsed < 0.30
+
+
+def test_mcts_rollout_blocks_opponent_1ply_win():
+    from agentwars.games.live_game import LiveGameState
+
+    # Opponent (-1) threatens immediate win at index 2 (row 0, col 2)
+    b = (
+        -1, -1, 0,
+        1, 0, 0,
+        0, 0, 0,
+    )
+    state = LiveGameState(rows=3, cols=3, win_k=3, board=b, player=1, moves_played=3)
+    mcts = MCTSAgent(seed=11, rollout_depth=1)
+    # With 1-ply block in _simulate_with_trace, P1 deterministically blocks at index 2
+    _, trace = mcts._simulate_with_trace(state, root_player=1)
+    assert trace[0] == (1, 2)
+
+
+def test_mcts_rave_and_progressive_widening_on_gomoku9_and_breakthrough():
+    from agentwars.games.breakthrough import BreakthroughState
+    from agentwars.games.live_game import LiveGameState
+
+    mcts = MCTSAgent(seed=42, exploration=1.414, rave_equiv=300.0)
+    rnd = RandomAgent(seed=77)
+
+    # 1. Breakthrough 6x6
+    stats_bt = run_arena(
+        lambda: BreakthroughState(6, 6), mcts, rnd, num_games=4, time_limit=0.15
+    )
+    assert stats_bt.p1_wins >= 3, f"Expected MCTS+RAVE to dominate Breakthrough: {stats_bt}"
+    assert stats_bt.p1_max_ms < 250.0
+
+    # 2. Gomoku 9x9 (win_k=5)
+    stats_g9 = run_arena(
+        lambda: LiveGameState(9, 9, 5), mcts, rnd, num_games=2, time_limit=0.25
+    )
+    assert stats_g9.p1_wins == 2, f"Expected MCTS+RAVE to win 2/2 on Gomoku 9x9: {stats_g9}"

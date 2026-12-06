@@ -1,4 +1,4 @@
-"""Time-budgeted Monte Carlo Tree Search (MCTS) agent with mistake memory."""
+"""Time-budgeted MCTS with RAVE/AMAF, Progressive Widening, and tactical rollouts."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import time
 from typing import Any, Hashable, Optional
 
 from agentwars.core.base import BaseAgent, GameState
-from agentwars.core.metrics import SearchMetrics
 from agentwars.core.memory import ExperienceMemory
+from agentwars.core.metrics import SearchMetrics
 
 
 class _MCTSNode:
@@ -22,6 +22,8 @@ class _MCTSNode:
         "untried_actions",
         "wins",
         "visits",
+        "amaf_wins",
+        "amaf_visits",
     )
 
     def __init__(
@@ -43,30 +45,47 @@ class _MCTSNode:
         )
         self.wins: float = 0.0
         self.visits: int = 0
+        self.amaf_wins: dict[Any, float] = {}
+        self.amaf_visits: dict[Any, int] = {}
 
-    def ucb1_select(self, exploration: float) -> _MCTSNode:
-        log_n = math.log(self.visits)
-        return max(
-            self.children,
-            key=lambda c: (c.wins / c.visits)
-            + exploration * math.sqrt(log_n / c.visits),
-        )
+    def ucb1_select(self, exploration: float, rave_equiv: float = 300.0) -> _MCTSNode:
+        log_n = math.log(max(1, self.visits))
+        amaf_w = self.amaf_wins
+        amaf_v = self.amaf_visits
+
+        def _score(c: _MCTSNode) -> float:
+            q = c.wins / c.visits
+            u = exploration * math.sqrt(log_n / c.visits)
+            an = amaf_v.get(c.action, 0)
+            if an > 0:
+                aq = amaf_w.get(c.action, 0.0) / an
+                beta = an / (c.visits + an + 4.0 * c.visits * an / rave_equiv)
+                return (1.0 - beta) * q + beta * aq + u
+            return q + u
+
+        return max(self.children, key=_score)
 
 
 class MCTSAgent(BaseAgent):
-    """UCB1 MCTS agent for high-branching-factor games."""
+    """RAVE + Progressive Widening MCTS agent for high-branching-factor games."""
 
     def __init__(
         self,
         name: str = "MCTSAgent",
         exploration: float = 1.414,
         rollout_depth: int = 40,
+        rave_equiv: float = 300.0,
+        pw_coeff: float = 2.0,
+        pw_alpha: float = 0.5,
         memory: Optional[ExperienceMemory] = None,
         seed: Optional[int] = None,
     ) -> None:
         self.name = name
         self.exploration = exploration
         self.rollout_depth = rollout_depth
+        self.rave_equiv = rave_equiv
+        self.pw_coeff = pw_coeff
+        self.pw_alpha = pw_alpha
         self.memory = memory if memory is not None else ExperienceMemory()
         self._rng = random.Random(seed)
         self.last_search = SearchMetrics(engine="mcts")
@@ -78,6 +97,9 @@ class MCTSAgent(BaseAgent):
             iterations=iterations,
             elapsed_seconds=elapsed,
         )
+
+    def _max_children(self, visits: int) -> int:
+        return max(2, int(self.pw_coeff * (max(1, visits) ** self.pw_alpha)))
 
     def choose_action(
         self,
@@ -119,12 +141,19 @@ class MCTSAgent(BaseAgent):
         while time.perf_counter() < deadline:
             iterations += 1
             node = root
-            # 1. Selection
-            while not node.untried_actions and node.children:
-                node = node.ucb1_select(self.exploration)
+            tree_moves: list[tuple[_MCTSNode, int, Any]] = []
 
-            # 2. Expansion
-            if node.untried_actions:
+            # 1. Selection with Progressive Widening + RAVE
+            while node.children and (
+                not node.untried_actions
+                or len(node.children) >= self._max_children(node.visits)
+            ):
+                node = node.ucb1_select(self.exploration, self.rave_equiv)
+                if node.player_who_moved is not None:
+                    tree_moves.append((node, node.player_who_moved, node.action))
+
+            # 2. Expansion (respecting Progressive Widening cap)
+            if node.untried_actions and len(node.children) < self._max_children(node.visits):
                 act = node.untried_actions.pop()
                 mover = node.state.current_player()
                 nxt_state = node.state.apply_action(act)
@@ -136,12 +165,21 @@ class MCTSAgent(BaseAgent):
                 )
                 node.children.append(child)
                 node = child
+                tree_moves.append((node, mover, act))
 
-            # 3. Rollout (fast random/heuristic simulation)
-            winner = self._simulate(node.state, root_player, deadline)
+            # 3. Tactical Rollout with trace for AMAF/RAVE
+            winner, rollout_moves = self._simulate_with_trace(
+                node.state, root_player, deadline
+            )
 
-            # 4. Backpropagation
+            # 4. Backpropagation + AMAF/RAVE update
+            # Collect all (mover, action) pairs played from the leaf onward
+            all_played: list[tuple[int, Any]] = [
+                (m, a) for (_, m, a) in tree_moves
+            ] + rollout_moves
+
             cur: Optional[_MCTSNode] = node
+            # Track moves played at or below `cur`
             while cur is not None:
                 cur.visits += 1
                 if cur.player_who_moved is not None:
@@ -149,6 +187,22 @@ class MCTSAgent(BaseAgent):
                         cur.wins += 1.0
                     elif winner == 0 or winner is None:
                         cur.wins += 0.5
+
+                # Update AMAF statistics for actions played by cur's side-to-move
+                if cur.children:
+                    side_to_move = cur.state.current_player()
+                    reward = (
+                        1.0
+                        if winner == side_to_move
+                        else (0.5 if (winner == 0 or winner is None) else 0.0)
+                    )
+                    seen_acts: set[Any] = set()
+                    for m, a in all_played:
+                        if m == side_to_move and a not in seen_acts:
+                            seen_acts.add(a)
+                            cur.amaf_visits[a] = cur.amaf_visits.get(a, 0) + 1
+                            cur.amaf_wins[a] = cur.amaf_wins.get(a, 0.0) + reward
+
                 cur = cur.parent
 
         if not root.children:
@@ -169,14 +223,27 @@ class MCTSAgent(BaseAgent):
         root_player: int,
         deadline: float = math.inf,
     ) -> Optional[int]:
+        winner, _ = self._simulate_with_trace(state, root_player, deadline)
+        return winner
+
+    def _simulate_with_trace(
+        self,
+        state: GameState,
+        root_player: int,
+        deadline: float = math.inf,
+    ) -> tuple[Optional[int], list[tuple[int, Any]]]:
         cur = state
         steps = 0
+        trace: list[tuple[int, Any]] = []
+
         while not cur.is_terminal() and steps < self.rollout_depth:
             if time.perf_counter() >= deadline:
                 break
             legal = cur.legal_actions()
             if not legal:
                 break
+
+            mover = cur.current_player()
             if steps == 0:
                 candidates = cur.order_actions(legal)[:4]
             elif len(legal) <= 4:
@@ -184,35 +251,60 @@ class MCTSAgent(BaseAgent):
             else:
                 candidates = self._rng.sample(legal, 4)
 
-            # Bias the first rollout move by domain ordering, then use cheap
-            # random candidates and 1-ply wins to avoid repeated full ordering.
-            winning_action = None
+            # 1. Immediate 1-ply win check
+            chosen_action = None
             for action in candidates:
                 if time.perf_counter() >= deadline:
                     break
                 nxt = cur.apply_action(action)
-                if nxt.is_terminal() and nxt.winner() == cur.current_player():
-                    winning_action = action
+                if nxt.is_terminal() and nxt.winner() == mover:
+                    chosen_action = action
                     break
 
             if time.perf_counter() >= deadline:
                 break
-            if winning_action is not None:
-                cur = cur.apply_action(winning_action)
-            else:
-                cur = cur.apply_action(self._rng.choice(candidates))
+
+            # 2. 1-ply opponent-win blocking on early rollout steps
+            if chosen_action is None and steps < 2 and len(candidates) > 1:
+                probe_nxt = cur.apply_action(candidates[-1])
+                if not probe_nxt.is_terminal() and probe_nxt.current_player() != mover:
+                    opp = probe_nxt.current_player()
+                    for opp_act in probe_nxt.order_actions(probe_nxt.legal_actions())[:4]:
+                        after = probe_nxt.apply_action(opp_act)
+                        if after.is_terminal() and after.winner() == opp:
+                            if opp_act in legal:
+                                chosen_action = opp_act
+                            break
+
+            # 3. Heuristic-weighted selection vs random exploration
+            if chosen_action is None:
+                if (
+                    steps == 0
+                    and len(candidates) > 1
+                    and hasattr(self._rng, "random")
+                    and self._rng.random() < 0.7
+                ):
+                    chosen_action = max(
+                        candidates[:3],
+                        key=lambda a: cur.apply_action(a).evaluate(mover),
+                    )
+                else:
+                    chosen_action = self._rng.choice(candidates)
+
+            cur = cur.apply_action(chosen_action)
+            trace.append((mover, chosen_action))
             steps += 1
 
         if cur.is_terminal():
-            return cur.winner()
+            return cur.winner(), trace
 
         # Heuristic cutoff if rollout depth reached
         score = cur.evaluate(root_player)
         if score > 0:
-            return root_player
+            return root_player, trace
         if score < 0:
-            return -root_player
-        return 0
+            return -root_player, trace
+        return 0, trace
 
     def on_game_end(
         self,

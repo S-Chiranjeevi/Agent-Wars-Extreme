@@ -189,3 +189,86 @@ def build_50_opponents() -> list[BaseAgent]:
 
     assert len(opps) == 50, f"Expected 50 opponents, got {len(opps)}"
     return opps
+
+
+class OpponentTracker:
+    """Online opponent model estimating greediness, blunder rate, and search strength."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.moves_observed: int = 0
+        self.greedy_matches: int = 0
+        self.blunders: int = 0
+        self.top_order_matches: int = 0
+
+    def observe(self, state: GameState, opp_action: Any) -> None:
+        """Observe an opponent's move from `state` and update online statistics."""
+        legal = state.legal_actions()
+        if not legal or opp_action not in legal:
+            return
+
+        opp = state.current_player()
+        self.moves_observed += 1
+
+        ordered = state.order_actions(legal)
+        if opp_action in ordered[:2]:
+            self.top_order_matches += 1
+
+        # Evaluate all 1-ply replies to measure greediness & tactical blunders
+        best_eval = -math.inf
+        chosen_eval = -math.inf
+        missed_win = False
+        allowed_opp_win = False
+
+        for act in legal:
+            nxt = state.apply_action(act)
+            if nxt.is_terminal() and nxt.winner() == opp:
+                val = 1_000_000.0
+                if act != opp_action:
+                    missed_win = True
+            else:
+                val = nxt.evaluate(opp)
+            if val > best_eval:
+                best_eval = val
+            if act == opp_action:
+                chosen_eval = val
+                # Check if opponent's chosen move leaves an immediate 1-ply win
+                if not nxt.is_terminal() and nxt.current_player() == -opp:
+                    for reply in nxt.order_actions(nxt.legal_actions())[:6]:
+                        after = nxt.apply_action(reply)
+                        if after.is_terminal() and after.winner() == -opp:
+                            allowed_opp_win = True
+                            break
+
+        if chosen_eval >= best_eval - 1e-6:
+            self.greedy_matches += 1
+        if missed_win or allowed_opp_win or (best_eval - chosen_eval) > 150.0:
+            self.blunders += 1
+
+    def greediness(self) -> float:
+        return self.greedy_matches / max(1, self.moves_observed)
+
+    def blunder_rate(self) -> float:
+        return self.blunders / max(1, self.moves_observed)
+
+    def estimated_strength(self) -> str:
+        if self.moves_observed < 2:
+            return "unknown"
+        br = self.blunder_rate()
+        gr = self.greediness()
+        if br >= 0.35:
+            return "random"
+        if gr >= 0.75 and br <= 0.2:
+            return "greedy"
+        if br <= 0.1 and self.top_order_matches / max(1, self.moves_observed) >= 0.6:
+            return "tactical"
+        return "mixed"
+
+    def recommended_style(self) -> str:
+        """Return 'sharp' to exploit weak/greedy bots, or 'solid' against tactical searchers."""
+        strength = self.estimated_strength()
+        if strength in ("random", "greedy"):
+            return "sharp"
+        return "solid"

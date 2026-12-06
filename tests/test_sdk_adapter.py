@@ -225,3 +225,80 @@ def test_build_runner_loads_trained_book_and_mock_server(tmp_path):
     )
     assert summary["turns"] > 0
     assert summary["match_log"] is not None
+
+
+def test_bidirectional_action_format_normalization(tmp_path):
+    from agentwars.games.live_game import parse_raw_state
+
+    runner = CompetitionRunner(
+        parser=parse_raw_state,
+        memory_path=str(tmp_path / "codec.json"),
+        time_limit=0.3,
+        match_log_dir=tmp_path / "logs",
+    )
+    # P1 has (0,0)=1 and (0,1)=1 -> winning move is (0,2) = index 2 = "c1"
+    raw_win = {
+        "board": [
+            [1, 1, 0],
+            [-1, -1, 0],
+            [0, 0, 0],
+        ],
+        "player": 1,
+        "win_k": 3,
+    }
+    try:
+        # 1. (row, col) tuple format
+        valid_tuples = [(2, 2), (1, 2), (0, 2), (2, 0)]
+        assert runner.play(raw_win, valid_actions=valid_tuples) == (0, 2)
+
+        # 2. {"row": r, "col": c} dict format
+        valid_dicts = [
+            {"row": 2, "col": 2},
+            {"row": 1, "col": 2},
+            {"row": 0, "col": 2},
+        ]
+        assert runner.play(raw_win, valid_actions=valid_dicts) == {"row": 0, "col": 2}
+
+        # 3. String algebraic ("c1" == row 0, col 2) and "r,c" format
+        valid_alg = ["c3", "c2", "c1"]
+        assert runner.play(raw_win, valid_actions=valid_alg) == "c1"
+
+        valid_rc = ["2,2", "1,2", "0,2"]
+        assert runner.play(raw_win, valid_actions=valid_rc) == "0,2"
+    finally:
+        runner.close()
+
+
+class _TimeoutOnceAgent(BaseAgent):
+    name = "TimeoutOnceAgent"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def choose_action(self, state, valid_actions=None, time_limit=3.5):
+        self.calls += 1
+        if self.calls == 1:
+            time.sleep(0.3)
+        return valid_actions[-1]
+
+
+def test_watchdog_recovery_after_hard_timeout(tmp_path):
+    runner = CompetitionRunner(
+        parser=_parse_connect4,
+        agent=_TimeoutOnceAgent(),
+        memory_path=str(tmp_path / "watchdog.json"),
+        time_limit=0.05,
+        hard_timeout_slack=0.03,
+        match_log_dir=tmp_path / "logs",
+    )
+    raw_state = {"board": [0] * 42, "heights": [0] * 7, "player": 1}
+    try:
+        # First call times out and returns fallback valid_actions[0]
+        assert runner.play(raw_state, valid_actions=[1, 5]) == 1
+        # Immediate second call while worker is still unwinding also returns safe fallback
+        assert runner.play(raw_state, valid_actions=[2, 6]) == 2
+        # After worker finishes unwinding, runner recovers and returns agent's choice
+        time.sleep(0.35)
+        assert runner.play(raw_state, valid_actions=[3, 4]) == 4
+    finally:
+        runner.close()

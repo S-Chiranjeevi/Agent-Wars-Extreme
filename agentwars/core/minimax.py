@@ -139,6 +139,13 @@ class AlphaBetaAgent(BaseAgent):
         if len(search_actions) == 1:
             self._record_search(start, completed_depth)
             return search_actions[0]
+
+        # Instant <1ms Wilson-bounded opening book lookup when tactically safe
+        book_move = self.memory.suggest_book_move(root_key, search_actions)
+        if book_move is not None:
+            self._record_search(start, completed_depth)
+            return book_move
+
         # Prioritize proven winning opening moves from ExperienceMemory
         search_actions = sorted(
             search_actions,
@@ -325,6 +332,8 @@ class AlphaBetaAgent(BaseAgent):
         best_act = actions[0]
         best_val = -math.inf
         root_key = state.state_key()
+        z_fn = getattr(state, "zobrist_hash", None)
+        tt_key = z_fn() if callable(z_fn) else root_key
         cur_player = state.current_player()
 
         for index, act in enumerate(actions):
@@ -366,7 +375,7 @@ class AlphaBetaAgent(BaseAgent):
         else:
             flag = EXACT
 
-        self._store_tt(root_key, depth, flag, best_val, best_act)
+        self._store_tt(tt_key, depth, flag, best_val, best_act)
         return best_act, best_val
 
     def _negamax(
@@ -398,7 +407,8 @@ class AlphaBetaAgent(BaseAgent):
 
         alpha_orig = alpha
         beta_orig = beta
-        key = state.state_key()
+        z_fn = getattr(state, "zobrist_hash", None)
+        key = z_fn() if callable(z_fn) else state.state_key()
         tt_entry = self._tt.get(key)
         tt_move = None
         if tt_entry is not None:
