@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from agentwars.arena import run_arena
 from agentwars.core.baselines import RandomAgent
+from agentwars.core.hybrid import HybridPortfolioAgent
 from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.breakthrough import BreakthroughState
 from agentwars.games.connect_k import ConnectKState
+from agentwars.games.dots_and_boxes import DotsAndBoxesState
+from agentwars.games.live_game import LiveGameState
+from agentwars.games.mancala import MancalaState
 from agentwars.games.nim import NimState
 
 
@@ -36,3 +40,38 @@ def test_connect7_beats_random_quickly():
     stats = run_arena(lambda: ConnectKState(7, 9, 5), ab, rnd, num_games=4, time_limit=0.12)
     assert stats.p1_wins == 4
     assert stats.p1_max_ms < 250.0
+
+
+def test_dots_and_boxes_extra_turn_and_domination():
+    # Completing a box grants an extra turn
+    edges = [0] * 24
+    edges[0] = edges[3] = edges[12] = 1  # 3 sides of top-left box
+    s = DotsAndBoxesState(3, 3, edges=tuple(edges), player=1)
+    nxt = s.apply_action(13)  # 4th side completes box
+    assert nxt.scores == (1, 0)
+    assert nxt.current_player() == 1
+
+    champ = HybridPortfolioAgent(max_depth=10)
+    rnd = RandomAgent(seed=55)
+    stats = run_arena(lambda: DotsAndBoxesState(3, 3), champ, rnd, num_games=4, time_limit=0.12)
+    assert stats.p1_wins == 4
+
+
+def test_mancala_extra_turn_and_domination():
+    s = MancalaState(player=1)
+    # Pit 2 has 4 stones -> lands in store index 6 -> extra turn!
+    nxt = s.apply_action(2)
+    assert nxt.current_player() == 1
+    assert nxt.pits[6] == 1
+
+    champ = HybridPortfolioAgent(max_depth=10)
+    rnd = RandomAgent(seed=77)
+    stats = run_arena(lambda: MancalaState(), champ, rnd, num_games=4, time_limit=0.12)
+    assert stats.p1_wins == 4
+
+
+def test_gomoku9_hybrid_switches_cleanly():
+    champ = HybridPortfolioAgent(max_depth=6, mcts_branch_threshold=36)
+    rnd = RandomAgent(seed=88)
+    stats = run_arena(lambda: LiveGameState(9, 9, 5), champ, rnd, num_games=2, time_limit=0.45)
+    assert stats.p1_wins == 2

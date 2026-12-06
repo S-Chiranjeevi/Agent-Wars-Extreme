@@ -16,7 +16,9 @@ from agentwars.core.hybrid import HybridPortfolioAgent
 from agentwars.core.mcts import MCTSAgent
 from agentwars.games.breakthrough import BreakthroughState
 from agentwars.games.connect_k import ConnectKState
+from agentwars.games.dots_and_boxes import DotsAndBoxesState
 from agentwars.games.live_game import LiveGameState
+from agentwars.games.mancala import MancalaState
 from agentwars.games.nim import NimState
 from agentwars.games.othello import OthelloState
 
@@ -25,10 +27,13 @@ def run_benchmark(time_limit: float = 0.15, games: int = 6) -> None:
     suites = [
         ("LiveGrid-3x3", lambda: LiveGameState(3, 3, 3)),
         ("LiveGrid-5x5-k4", lambda: LiveGameState(5, 5, 4)),
+        ("Gomoku-9x9-k5", lambda: LiveGameState(9, 9, 5)),
         ("Connect4-6x7", lambda: ConnectKState(6, 7, 4)),
         ("Connect7-7x9-k5", lambda: ConnectKState(7, 9, 5)),
         ("Othello-6x6", lambda: OthelloState(6)),
         ("Breakthrough-6x6", lambda: BreakthroughState(6, 6)),
+        ("DotsAndBoxes-3x3", lambda: DotsAndBoxesState(3, 3)),
+        ("Mancala-6pits", lambda: MancalaState()),
         ("Nim-3-5-7", lambda: NimState((3, 5, 7))),
     ]
 

@@ -27,7 +27,9 @@ from agentwars.core.memory import ExperienceMemory
 from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.breakthrough import BreakthroughState
 from agentwars.games.connect_k import ConnectKState
+from agentwars.games.dots_and_boxes import DotsAndBoxesState
 from agentwars.games.live_game import LiveGameState
+from agentwars.games.mancala import MancalaState
 from agentwars.games.nim import NimState
 from agentwars.games.othello import OthelloState
 
@@ -37,10 +39,13 @@ SHARED_MEMORY = ExperienceMemory(MEMORY_PATH)
 GAME_SPECS = {
     "live3": {"label": "Grid 3x3 (k=3)", "rows": 3, "cols": 3, "factory": lambda: LiveGameState(3, 3, 3)},
     "live5": {"label": "Grid 5x5 (k=4)", "rows": 5, "cols": 5, "factory": lambda: LiveGameState(5, 5, 4)},
+    "gomoku9": {"label": "Gomoku 9x9 (k=5)", "rows": 9, "cols": 9, "factory": lambda: LiveGameState(9, 9, 5)},
     "connect4": {"label": "Connect-4 (6x7)", "rows": 6, "cols": 7, "factory": lambda: ConnectKState(6, 7, 4)},
     "connect7": {"label": "Connect-7 (7x9, k=5)", "rows": 7, "cols": 9, "factory": lambda: ConnectKState(7, 9, 5)},
     "othello": {"label": "Othello (6x6)", "rows": 6, "cols": 6, "factory": lambda: OthelloState(6)},
     "breakthrough": {"label": "Breakthrough (6x6 Chess-Lite)", "rows": 6, "cols": 6, "factory": lambda: BreakthroughState(6, 6)},
+    "dotsboxes": {"label": "Dots & Boxes (3x3)", "rows": 4, "cols": 6, "factory": lambda: DotsAndBoxesState(3, 3)},
+    "mancala": {"label": "Mancala (6 pits)", "rows": 2, "cols": 7, "factory": lambda: MancalaState()},
     "nim": {"label": "Nim Heaps (3,5,7)", "rows": 3, "cols": 7, "factory": lambda: NimState((3, 5, 7))},
 }
 
@@ -48,8 +53,11 @@ GAME_SPECS = {
 def _snapshot_board(state: GameState) -> list[int]:
     if hasattr(state, "board"):
         return list(getattr(state, "board"))
+    if isinstance(state, DotsAndBoxesState):
+        return list(state.edges)
+    if isinstance(state, MancalaState):
+        return [1 if x > 0 else 0 for x in state.pits]
     if isinstance(state, NimState):
-        # Render each heap as stones (1) padded with empty (0) across 7 columns
         cells: list[int] = []
         for h in state.heaps:
             cells.extend([1] * h + [0] * (7 - h))
@@ -192,10 +200,13 @@ HTML_PAGE = """<!doctype html>
     <label>Game
       <select id="game">
         <option value="live5">Grid 5x5 (k=4)</option>
+        <option value="gomoku9">Gomoku 9x9 (k=5)</option>
         <option value="connect4">Connect-4 (6x7)</option>
         <option value="connect7">Connect-7 (7x9, k=5)</option>
         <option value="othello">Othello (6x6)</option>
         <option value="breakthrough">Breakthrough (6x6 Chess-Lite)</option>
+        <option value="dotsboxes">Dots &amp; Boxes (3x3)</option>
+        <option value="mancala">Mancala (6 pits)</option>
         <option value="nim">Nim Heaps (3,5,7)</option>
         <option value="live3">Grid 3x3 (k=3)</option>
       </select>
