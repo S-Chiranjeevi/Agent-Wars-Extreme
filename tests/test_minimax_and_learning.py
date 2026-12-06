@@ -176,3 +176,41 @@ def test_memorized_agent_avoids_repeated_losing_opening():
     ab_mem = AlphaBetaAgent(name="AB-Mem", max_depth=2, memory=mem)
     chosen = ab_mem.choose_action(s0, time_limit=0.2)
     assert chosen != 3
+
+
+def test_depth_preferred_tt_replacement():
+    agent = AlphaBetaAgent(max_depth=4, tt_capacity=4)
+    # Insert 1 deep entry and 3 shallow entries
+    agent._store_tt("deep_root", depth=6, flag=0, value=100.0, best_act=4)
+    agent._store_tt("shallow_1", depth=1, flag=0, value=1.0, best_act=0)
+    agent._store_tt("shallow_2", depth=1, flag=0, value=2.0, best_act=1)
+    agent._store_tt("shallow_3", depth=1, flag=0, value=3.0, best_act=2)
+
+    # Shallower update to an existing key must NOT overwrite deeper entry
+    agent._store_tt("deep_root", depth=2, flag=0, value=0.0, best_act=0)
+    assert agent._tt["deep_root"][0] == 6
+
+    # Inserting a 5th entry at capacity must evict a shallow entry, not deep_root
+    agent._store_tt("mid_node", depth=3, flag=0, value=10.0, best_act=3)
+    assert len(agent._tt) == 4
+    assert "deep_root" in agent._tt
+    assert "mid_node" in agent._tt
+
+
+def test_three_ply_tactical_puzzle_with_quiescence_and_lmr():
+    # 3-ply fork puzzle: neither player has a 1-ply win, but playing 4 creates
+    # two simultaneous winning threats (0-4-8 and 6-4-2) for a forced ply-3 win.
+    fork_board = (
+        1, -1, 0,
+        -1, 0, 0,
+        1, 0, 0,
+    )
+    state = GridKState(3, 3, 3, board=fork_board, player=1, moves_played=4)
+
+    # Even at max_depth=2, quiescence extends at depth==0 to spot the ply-3 win
+    q_agent = AlphaBetaAgent(max_depth=2)
+    assert q_agent.choose_action(state, time_limit=0.5) == 4
+
+    # At max_depth=5 (triggers LMR for depth>=3, index>=4), still finds 4 fast
+    lmr_agent = AlphaBetaAgent(max_depth=5)
+    assert lmr_agent.choose_action(state, time_limit=0.5) == 4

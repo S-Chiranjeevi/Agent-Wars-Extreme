@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import islice
 import math
 import time
 from typing import Any, Hashable, Optional
@@ -175,9 +176,102 @@ class AlphaBetaAgent(BaseAgent):
                 self._tt[key] = (depth, flag, value, best_act)
             return
         if len(self._tt) >= self.tt_capacity:
-            # O(1) FIFO eviction of oldest entry so fresh positions keep caching
-            del self._tt[next(iter(self._tt))]
+            # Depth-preferred eviction: evict shallowest among a bounded window of oldest entries
+            victim_key = min(
+                islice(self._tt.keys(), 16),
+                key=lambda k: self._tt[k][0],
+            )
+            del self._tt[victim_key]
         self._tt[key] = (depth, flag, value, best_act)
+
+    def _search_child(
+        self,
+        nxt: GameState,
+        same_player: bool,
+        depth: int,
+        alpha: float,
+        beta: float,
+        ply: int,
+    ) -> float:
+        if same_player:
+            return self._negamax(nxt, depth, alpha, beta, ply)
+        return -self._negamax(nxt, depth, -beta, -alpha, ply)
+
+    def _quiescence(
+        self,
+        state: GameState,
+        alpha: float,
+        beta: float,
+        ply: int,
+        q_depth: int = 2,
+    ) -> float:
+        self._nodes += 1
+        if (self._nodes & 63) == 0:
+            self._check_time()
+
+        player = state.current_player()
+        if state.is_terminal():
+            w = state.winner()
+            if w == player:
+                return WIN_SCORE - ply
+            if w == 0 or w is None:
+                return 0.0
+            return -WIN_SCORE + ply
+
+        stand_pat = state.evaluate(player)
+        if q_depth <= 0:
+            return stand_pat
+
+        actions = state.order_actions(state.legal_actions())
+        if not actions:
+            return stand_pat
+
+        # 1. Immediate 1-ply tactical win check
+        for act in actions:
+            self._check_time()
+            nxt = state.apply_action(act)
+            if nxt.is_terminal() and nxt.winner() == player:
+                return WIN_SCORE - (ply + 1)
+
+        if stand_pat >= beta:
+            return stand_pat
+
+        # 2. Detect opponent 1-ply winning threats and extend on forced blocking moves
+        threat_moves: list[Any] = []
+        seen_threats: set[Any] = set()
+        for probe in actions[:2]:
+            self._check_time()
+            nxt = state.apply_action(probe)
+            if nxt.is_terminal() or nxt.current_player() == player:
+                continue
+            opp = nxt.current_player()
+            for opp_act in nxt.order_actions(nxt.legal_actions()):
+                self._check_time()
+                after_opp = nxt.apply_action(opp_act)
+                if after_opp.is_terminal() and after_opp.winner() == opp:
+                    if opp_act in actions and opp_act not in seen_threats:
+                        seen_threats.add(opp_act)
+                        threat_moves.append(opp_act)
+                    break
+
+        if not threat_moves:
+            return stand_pat
+
+        best_val = -math.inf
+        for block_act in threat_moves:
+            self._check_time()
+            nxt = state.apply_action(block_act)
+            if nxt.current_player() == player:
+                val = self._quiescence(nxt, alpha, beta, ply + 1, q_depth - 1)
+            else:
+                val = -self._quiescence(nxt, -beta, -alpha, ply + 1, q_depth - 1)
+            if val > best_val:
+                best_val = val
+            if val > alpha:
+                alpha = val
+            if alpha >= beta:
+                break
+        return best_val
 
     def _search_root(
         self,
@@ -259,7 +353,7 @@ class AlphaBetaAgent(BaseAgent):
             return -WIN_SCORE + ply
 
         if depth <= 0:
-            return state.evaluate(player)
+            return self._quiescence(state, alpha, beta, ply, q_depth=2)
 
         alpha_orig = alpha
         beta_orig = beta
@@ -282,6 +376,7 @@ class AlphaBetaAgent(BaseAgent):
         if not actions:
             return state.evaluate(player)
 
+        killers = self._killers.get(ply, ())
         best_val = -math.inf
         best_act = actions[0]
 
@@ -289,20 +384,17 @@ class AlphaBetaAgent(BaseAgent):
             nxt = state.apply_action(act)
             same_player = nxt.current_player() == player
             if index == 0:
-                if same_player:
-                    val = self._negamax(nxt, depth - 1, alpha, beta, ply + 1)
-                else:
-                    val = -self._negamax(nxt, depth - 1, -beta, -alpha, ply + 1)
-            elif same_player:
-                null_beta = min(beta, math.nextafter(alpha, math.inf))
-                val = self._negamax(nxt, depth - 1, alpha, null_beta, ply + 1)
-                if alpha < val < beta:
-                    val = self._negamax(nxt, depth - 1, alpha, beta, ply + 1)
+                val = self._search_child(nxt, same_player, depth - 1, alpha, beta, ply + 1)
             else:
-                null_alpha = min(beta, math.nextafter(alpha, math.inf))
-                val = -self._negamax(nxt, depth - 1, -null_alpha, -alpha, ply + 1)
+                is_quiet = (tt_move is None or act != tt_move) and (act not in killers)
+                use_lmr = depth >= 3 and index >= 4 and is_quiet
+                search_depth = depth - 2 if use_lmr else depth - 1
+                null_beta = min(beta, math.nextafter(alpha, math.inf))
+                val = self._search_child(nxt, same_player, search_depth, alpha, null_beta, ply + 1)
+                if use_lmr and val > alpha:
+                    val = self._search_child(nxt, same_player, depth - 1, alpha, null_beta, ply + 1)
                 if alpha < val < beta:
-                    val = -self._negamax(nxt, depth - 1, -beta, -alpha, ply + 1)
+                    val = self._search_child(nxt, same_player, depth - 1, alpha, beta, ply + 1)
 
             if val > best_val:
                 best_val = val
