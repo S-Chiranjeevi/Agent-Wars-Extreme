@@ -6,9 +6,57 @@ from typing import Any, Hashable, Optional
 
 from agentwars.core.base import GameState
 
+_CONNECT_ORDER_CACHE: dict[int, tuple[int, ...]] = {}
+_CONNECT_WINDOWS_CACHE: dict[tuple[int, int, int], tuple[tuple[int, ...], ...]] = {}
+
+
+def _get_col_order(cols: int) -> tuple[int, ...]:
+    cached = _CONNECT_ORDER_CACHE.get(cols)
+    if cached is not None:
+        return cached
+    center = cols // 2
+    order = tuple(sorted(range(cols), key=lambda c: abs(c - center)))
+    _CONNECT_ORDER_CACHE[cols] = order
+    return order
+
+
+def _get_connect_windows(rows: int, cols: int, win_k: int) -> tuple[tuple[int, ...], ...]:
+    key = (rows, cols, win_k)
+    cached = _CONNECT_WINDOWS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    windows: list[tuple[int, ...]] = []
+    for r in range(rows):
+        for c in range(cols):
+            for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
+                er = r + (win_k - 1) * dr
+                ec = c + (win_k - 1) * dc
+                if 0 <= er < rows and 0 <= ec < cols:
+                    windows.append(
+                        tuple((r + step * dr) * cols + c + step * dc for step in range(win_k))
+                    )
+    res = tuple(windows)
+    _CONNECT_WINDOWS_CACHE[key] = res
+    return res
+
 
 class ConnectKState(GameState):
     """Gravity-drop Connect-K on a `rows x cols` board."""
+
+    __slots__ = (
+        "rows",
+        "cols",
+        "win_k",
+        "board",
+        "heights",
+        "_player",
+        "moves_played",
+        "last_move",
+        "_cached_winner",
+        "_winner_checked",
+        "_col_order",
+        "_windows",
+    )
 
     def __init__(
         self,
@@ -31,10 +79,8 @@ class ConnectKState(GameState):
         self.last_move = last_move
         self._cached_winner: Optional[int] = None
         self._winner_checked = False
-
-        # Precompute center-outward column order for move ordering
-        center = cols // 2
-        self._col_order = sorted(range(cols), key=lambda c: abs(c - center))
+        self._col_order = _get_col_order(cols)
+        self._windows = _get_connect_windows(rows, cols, win_k)
 
     def state_key(self) -> Hashable:
         return (self.board, self._player)
@@ -120,35 +166,37 @@ class ConnectKState(GameState):
 
         score = 0.0
         rows, cols, k, b = self.rows, self.cols, self.win_k, self.board
+        opp = -player
         center_col = cols // 2
 
-        # Center column control bonus
         for r in range(rows):
             cell = b[r * cols + center_col]
             if cell == player:
                 score += 4.0
-            elif cell == -player:
+            elif cell == opp:
                 score -= 4.0
 
-        # Score all k-length windows
-        for r in range(rows):
-            for c in range(cols):
-                for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
-                    er = r + (k - 1) * dr
-                    ec = c + (k - 1) * dc
-                    if not (0 <= er < rows and 0 <= ec < cols):
-                        continue
-                    my_cnt = 0
-                    opp_cnt = 0
-                    for step in range(k):
-                        cell = b[(r + step * dr) * cols + (c + step * dc)]
-                        if cell == player:
-                            my_cnt += 1
-                        elif cell == -player:
-                            opp_cnt += 1
-                    if my_cnt > 0 and opp_cnt == 0:
-                        score += 10.0 ** (my_cnt - 1) if my_cnt < k else 100_000.0
-                    elif opp_cnt > 0 and my_cnt == 0:
-                        score -= (10.0 ** (opp_cnt - 1)) * 1.15 if opp_cnt < k else 100_000.0
+        own_threats = opp_threats = 0
+        for win in self._windows:
+            my_cnt = opp_cnt = 0
+            for idx in win:
+                cell = b[idx]
+                if cell == player:
+                    my_cnt += 1
+                elif cell == opp:
+                    opp_cnt += 1
+            if my_cnt > 0 and opp_cnt == 0:
+                if my_cnt == k - 1:
+                    own_threats += 1
+                score += 10.0 ** (my_cnt - 1)
+            elif opp_cnt > 0 and my_cnt == 0:
+                if opp_cnt == k - 1:
+                    opp_threats += 1
+                score -= (10.0 ** (opp_cnt - 1)) * 1.15
+
+        if own_threats >= 2:
+            score += 400.0
+        if opp_threats >= 2:
+            score -= 460.0
 
         return score

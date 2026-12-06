@@ -27,12 +27,12 @@ class ActionStats:
         return (self.wins + 0.5 * self.draws) / total
 
     def score_bias(self) -> float:
-        """Return a heuristic bias: positive for winning lines, negative for mistakes."""
+        """Return a bounded heuristic bias: positive for winning lines, negative for mistakes."""
         if self.visits == 0 and self.penalty == 0.0:
             return 0.0
         wr = self.win_rate()
-        # Strong penalty for moves that repeatedly led to losses
-        return (wr - 0.5) * min(self.visits, 10) * 5.0 - self.penalty
+        raw = (wr - 0.5) * min(self.visits, 10) * 2.0 - min(self.penalty * 0.2, 6.0)
+        return max(-10.0, min(10.0, raw))
 
 
 class ExperienceMemory:
@@ -62,14 +62,16 @@ class ExperienceMemory:
             return 0.0
         return stats.score_bias()
 
-    def is_known_mistake(self, state_key: Hashable, action: Any, threshold: float = 15.0) -> bool:
-        """Return True if this (state, action) has a heavy loss penalty."""
+    def is_known_mistake(self, state_key: Hashable, action: Any, threshold: float = 35.0) -> bool:
+        """Return True only when repeated losses prove this move is a blunder."""
         sk = self._k(state_key)
         ak = self._a(action)
         stats = self._table.get(sk, {}).get(ak)
         if stats is None:
             return False
-        return stats.penalty >= threshold or (stats.losses >= 2 and stats.wins == 0)
+        if stats.wins > 0 or stats.draws > 0:
+            return False
+        return stats.losses >= 3 or (stats.losses >= 2 and stats.penalty >= threshold)
 
     def record_game(
         self,
