@@ -224,7 +224,69 @@ class LiveGameState(GameState):
                     ordered.append(action)
         return ordered
 
-    def apply_action(self, action: int) -> LiveGameState:
+    def encode_action(self, action: Any) -> int:
+        """Convert external SDK action (`(r, c)`, `{'row': r, 'col': c}`, `'pass'`, int) to internal int."""
+        if isinstance(action, bool):
+            raise ValueError(f"Invalid boolean action: {action!r}")
+        if action in (-1, "pass", "PASS"):
+            return -1
+        if isinstance(action, dict) and action.get("pass"):
+            return -1
+        if isinstance(action, int):
+            if not (0 <= action < self.rows * self.cols):
+                raise ValueError(f"Action {action} out of bounds for {self.rows}x{self.cols}")
+            return action
+        if isinstance(action, (tuple, list)) and len(action) == 2:
+            r, c = int(action[0]), int(action[1])
+            if not (0 <= r < self.rows and 0 <= c < self.cols):
+                raise ValueError(f"Action {(r, c)} out of bounds for {self.rows}x{self.cols}")
+            return r * self.cols + c
+        if isinstance(action, dict) and "row" in action and "col" in action:
+            r, c = int(action["row"]), int(action["col"])
+            if not (0 <= r < self.rows and 0 <= c < self.cols):
+                raise ValueError(f"Action {action!r} out of bounds for {self.rows}x{self.cols}")
+            return r * self.cols + c
+        raise ValueError(f"Unsupported action format: {action!r}")
+
+    def decode_action(
+        self,
+        internal_action: int,
+        valid_actions: Optional[list[Any]] = None,
+        template: Any = None,
+    ) -> Any:
+        """Convert internal int action back to the caller's `valid_actions` or `template` format."""
+        if valid_actions:
+            for candidate in valid_actions:
+                try:
+                    if self.encode_action(candidate) == internal_action:
+                        return candidate
+                except ValueError:
+                    continue
+            if template is None:
+                template = valid_actions[0]
+
+        if internal_action == -1:
+            if isinstance(template, str):
+                return "pass"
+            if isinstance(template, dict):
+                return {"pass": True}
+            return -1
+
+        if not (0 <= internal_action < self.rows * self.cols):
+            raise ValueError(f"Internal action {internal_action} out of bounds")
+
+        r, c = divmod(internal_action, self.cols)
+        if isinstance(template, tuple):
+            return (r, c)
+        if isinstance(template, list):
+            return [r, c]
+        if isinstance(template, dict):
+            return {"row": r, "col": c}
+        return internal_action
+
+    def apply_action(self, action: Any) -> LiveGameState:
+        if not isinstance(action, int) or isinstance(action, bool):
+            action = self.encode_action(action)
         if action == -1:
             return LiveGameState(
                 rows=self.rows,
@@ -389,20 +451,42 @@ def parse_raw_state(raw_state: Any) -> LiveGameState:
     get = raw_state.get if isinstance(raw_state, dict) else lambda k, d=None: getattr(raw_state, k, d)
 
     raw_board = get("board")
-    if raw_board is None:
-        raise ValueError("raw_state missing 'board'")
+    if raw_board is None or not isinstance(raw_board, (list, tuple)) or len(raw_board) == 0:
+        raise ValueError("raw_state 'board' must be a non-empty list or tuple")
 
-    if raw_board and isinstance(raw_board[0], (list, tuple)):
+    if isinstance(raw_board[0], (list, tuple)):
         rows = len(raw_board)
         cols = len(raw_board[0])
+        if cols == 0:
+            raise ValueError("raw_state 2D 'board' rows must be non-empty")
+        for r_idx, row in enumerate(raw_board):
+            if not isinstance(row, (list, tuple)) or len(row) != cols:
+                raise ValueError(
+                    f"Ragged 2D board at row {r_idx}: expected {cols} columns, "
+                    f"got {len(row) if isinstance(row, (list, tuple)) else type(row).__name__}"
+                )
+        explicit_rows = get("rows")
+        explicit_cols = get("cols")
+        if explicit_rows is not None and int(explicit_rows) != rows:
+            raise ValueError(f"Row count mismatch: board has {rows}, rows={explicit_rows}")
+        if explicit_cols is not None and int(explicit_cols) != cols:
+            raise ValueError(f"Col count mismatch: board has {cols}, cols={explicit_cols}")
         flat_board = [0 if cell in (0, None, "") else normalize_player(cell) for row in raw_board for cell in row]
     else:
+        rows = int(get("rows", 3))
+        cols = int(get("cols", 3))
+        if rows <= 0 or cols <= 0:
+            raise ValueError(f"Board dimensions must be positive, got {rows}x{cols}")
+        if len(raw_board) != rows * cols:
+            raise ValueError(
+                f"Board length mismatch: expected {rows * cols} ({rows}x{cols}), got {len(raw_board)}"
+            )
         flat_board = [0 if cell in (0, None, "") else normalize_player(cell) for cell in raw_board]
-        rows = get("rows", 3)
-        cols = get("cols", 3)
 
     player = normalize_player(get("player", get("current_player", 1)))
-    win_k = get("win_k", min(rows, cols))
+    win_k = int(get("win_k", min(rows, cols)))
+    if win_k < 1 or win_k > max(rows, cols):
+        raise ValueError(f"Invalid win_k={win_k} for {rows}x{cols} board")
     moves_played = get("moves_played", sum(1 for c in flat_board if c != 0))
     last_move = get("last_move", None)
     consecutive_passes = get("consecutive_passes", 0)

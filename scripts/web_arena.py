@@ -1,9 +1,4 @@
-"""Interactive Browser Competition Arena for AgentWars 2026.
-
-Run `python scripts/web_arena.py` and open http://127.0.0.1:8765 to run
-multi-game tournaments, inspect live boards & latency, and watch
-ExperienceMemory learn from mistakes across rounds.
-"""
+"""Interactive Browser Competition Arena & Telemetry API for AgentWars 2026."""
 
 from __future__ import annotations
 
@@ -14,6 +9,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -32,6 +30,7 @@ from agentwars.games.live_game import LiveGameState
 from agentwars.games.mancala import MancalaState
 from agentwars.games.nim import NimState
 from agentwars.games.othello import OthelloState
+from scripts.virtual_league import run_virtual_league
 
 MEMORY_PATH = str(REPO_ROOT / "data" / "live_memory.json")
 SHARED_MEMORY = ExperienceMemory(MEMORY_PATH)
@@ -343,6 +342,10 @@ class ArenaHandler(BaseHTTPRequestHandler):
                     "blocked_mistakes": mistake_count,
                 }
             )
+        elif self.path.startswith("/api/elo"):
+            self._send_json(get_elo())
+        elif self.path.startswith("/api/history"):
+            self._send_json(load_match_history_summary())
         else:
             self._send_json({"error": "not found"}, status=404)
 
@@ -358,6 +361,10 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 time_limit=min(3.5, max(0.05, float(body.get("time_limit", 0.12)))),
             )
             self._send_json(res)
+        elif self.path.startswith("/api/elo"):
+            self._send_json(get_elo())
+        elif self.path.startswith("/api/history"):
+            self._send_json(load_match_history_summary())
         else:
             self._send_json({"error": "not found"}, status=404)
 
@@ -373,6 +380,88 @@ def main() -> None:
     server = ThreadingHTTPServer((args.host, args.port), ArenaHandler)
     print(f"AgentWars Browser Arena listening on http://{args.host}:{args.port}", flush=True)
     server.serve_forever()
+
+
+app = FastAPI(title="AgentWars 2026 Web Arena Telemetry")
+
+_LEAGUE_CACHE: dict[str, Any] | None = None
+_DEFAULT_MATCH_LOG_DIR = REPO_ROOT / "data" / "match_logs"
+
+
+def load_match_history_summary(
+    log_dir: Path | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Summarize recent JSONL match logs from `data/match_logs/`."""
+    target_dir = log_dir or _DEFAULT_MATCH_LOG_DIR
+    if not target_dir.exists():
+        return {"total_matches": 0, "wins": 0, "losses": 0, "draws": 0, "matches": []}
+
+    matches: list[dict[str, Any]] = []
+    wins = losses = draws = 0
+    files = sorted(target_dir.glob("*.jsonl"), reverse=True)[:limit]
+    for path in files:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            my_player = rec.get("my_player", 1)
+            winner = rec.get("winner")
+            turns = rec.get("turns", [])
+            latencies = [t.get("elapsed_ms", 0.0) for t in turns if isinstance(t, dict)]
+            if winner == my_player:
+                wins += 1
+            elif winner in (0, None):
+                draws += 1
+            else:
+                losses += 1
+            matches.append(
+                {
+                    "file": path.name,
+                    "my_player": my_player,
+                    "winner": winner,
+                    "turns": len(turns),
+                    "avg_ms": round(sum(latencies) / max(1, len(latencies)), 2),
+                }
+            )
+    return {
+        "total_matches": len(matches),
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "matches": matches,
+    }
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    return (
+        "<html><head><title>AgentWars 2026 Telemetry</title></head>"
+        "<body><h1>AgentWars 2026 Web Arena Telemetry</h1>"
+        "<p>Endpoints: <a href='/api/elo'>/api/elo</a> | "
+        "<a href='/api/history'>/api/history</a></p></body></html>"
+    )
+
+
+@app.get("/api/elo")
+def get_elo(refresh: bool = False, games_per_pair: int = 2, time_limit: float = 0.05) -> dict[str, Any]:
+    """Return Elo leaderboard and p95/p99 latency telemetry."""
+    global _LEAGUE_CACHE
+    if _LEAGUE_CACHE is None or refresh:
+        _LEAGUE_CACHE = run_virtual_league(
+            games_per_pair=games_per_pair,
+            time_limit=time_limit,
+        )
+    return _LEAGUE_CACHE
+
+
+@app.get("/api/history")
+def get_history(limit: int = 50) -> dict[str, Any]:
+    """Return match-history summary from JSONL match logs."""
+    return load_match_history_summary(limit=limit)
 
 
 if __name__ == "__main__":

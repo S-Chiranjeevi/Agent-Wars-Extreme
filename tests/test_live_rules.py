@@ -70,3 +70,52 @@ def test_parse_raw_state_2d_and_1d():
     assert s.current_player() == -1
     assert s.board == (1, 0, -1, 0, 1, 0, 0, 0, 0)
     assert not s.is_terminal()
+
+
+def test_action_codec_roundtrip_tuple_dict_int_and_pass():
+    state = LiveGameState(rows=4, cols=5, win_k=3)
+
+    # Flat integer
+    assert state.encode_action(7) == 7
+    assert state.decode_action(7, valid_actions=[6, 7, 8]) == 7
+
+    # (row, col) tuple -> cell (1, 2) = 1*5 + 2 = 7
+    assert state.encode_action((1, 2)) == 7
+    valid_tuples = [(1, 1), (1, 2), (2, 0)]
+    assert state.decode_action(7, valid_actions=valid_tuples) == (1, 2)
+
+    # {"row": r, "col": c} dict
+    assert state.encode_action({"row": 2, "col": 3}) == 13
+    valid_dicts = [{"row": 2, "col": 3}, {"row": 0, "col": 0}]
+    assert state.decode_action(13, valid_actions=valid_dicts) == {"row": 2, "col": 3}
+
+    # Pass moves
+    assert state.encode_action(-1) == -1
+    assert state.encode_action("pass") == -1
+    assert state.encode_action({"pass": True}) == -1
+    assert state.decode_action(-1, valid_actions=["pass"]) == "pass"
+    assert state.decode_action(-1, valid_actions=[-1]) == -1
+
+    # Out-of-bounds / invalid formats raise ValueError
+    with pytest.raises(ValueError):
+        state.encode_action((4, 0))
+    with pytest.raises(ValueError):
+        state.encode_action("invalid")
+
+
+def test_parse_raw_state_rejects_malformed_boards():
+    # Ragged 2D board
+    with pytest.raises(ValueError, match="Ragged 2D board"):
+        parse_raw_state({"board": [[1, 0, 0], [0, 1]], "player": 1})
+
+    # 1D length mismatch
+    with pytest.raises(ValueError, match="Board length mismatch"):
+        parse_raw_state({"board": [0] * 10, "rows": 3, "cols": 3, "player": 1})
+
+    # Empty board
+    with pytest.raises(ValueError):
+        parse_raw_state({"board": [], "player": 1})
+
+    # Dimension mismatch with explicit rows
+    with pytest.raises(ValueError):
+        parse_raw_state({"board": [[0, 0], [0, 0]], "rows": 3, "cols": 2, "player": 1})
