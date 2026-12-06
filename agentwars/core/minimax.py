@@ -291,16 +291,24 @@ class AlphaBetaAgent(BaseAgent):
                     val = self._negamax(nxt, depth - 1, alpha, beta, ply + 1)
                 else:
                     val = -self._negamax(nxt, depth - 1, -beta, -alpha, ply + 1)
-            elif same_player:
-                null_beta = min(beta, math.nextafter(alpha, math.inf))
-                val = self._negamax(nxt, depth - 1, alpha, null_beta, ply + 1)
-                if alpha < val < beta:
-                    val = self._negamax(nxt, depth - 1, alpha, beta, ply + 1)
             else:
-                null_alpha = min(beta, math.nextafter(alpha, math.inf))
-                val = -self._negamax(nxt, depth - 1, -null_alpha, -alpha, ply + 1)
-                if alpha < val < beta:
-                    val = -self._negamax(nxt, depth - 1, -beta, -alpha, ply + 1)
+                # Late Move Reductions (LMR) for quiet late moves at depth >= 3
+                reduction = 1 if (depth >= 3 and index >= 4) else 0
+                reduced_depth = depth - 1 - reduction
+                if same_player:
+                    null_beta = min(beta, math.nextafter(alpha, math.inf))
+                    val = self._negamax(nxt, reduced_depth, alpha, null_beta, ply + 1)
+                    if reduction > 0 and val > alpha:
+                        val = self._negamax(nxt, depth - 1, alpha, null_beta, ply + 1)
+                    if alpha < val < beta:
+                        val = self._negamax(nxt, depth - 1, alpha, beta, ply + 1)
+                else:
+                    null_alpha = min(beta, math.nextafter(alpha, math.inf))
+                    val = -self._negamax(nxt, reduced_depth, -null_alpha, -alpha, ply + 1)
+                    if reduction > 0 and val > alpha:
+                        val = -self._negamax(nxt, depth - 1, -null_alpha, -alpha, ply + 1)
+                    if alpha < val < beta:
+                        val = -self._negamax(nxt, depth - 1, -beta, -alpha, ply + 1)
 
             if val > best_val:
                 best_val = val
