@@ -19,7 +19,7 @@ class HybridPortfolioAgent(BaseAgent):
         self,
         name: str = "HybridChampion",
         max_depth: int = 12,
-        mcts_branch_threshold: int = 36,
+        mcts_branch_threshold: int = 64,
         memory: Optional[ExperienceMemory] = None,
     ) -> None:
         self.name = name

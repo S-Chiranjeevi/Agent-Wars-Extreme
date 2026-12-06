@@ -190,6 +190,7 @@ class ConnectKState(GameState):
 
         own_threats = opp_threats = 0
         own_playable = opp_playable = 0
+        own_parity = opp_parity = 0
         heights = self.heights
 
         for win in self._windows:
@@ -209,6 +210,11 @@ class ConnectKState(GameState):
                     er, ec = divmod(empty_idx, cols)
                     if rows - 1 - heights[ec] == er:
                         own_playable += 1
+                    elif rows % 2 == 0:
+                        # Classic Connect-4 row parity: P1 favors bottom-up even indices (0,2,4), P2 favors odd (1,3,5)
+                        r_bottom = rows - 1 - er
+                        if (player == 1 and r_bottom % 2 == 0) or (player == -1 and r_bottom % 2 == 1):
+                            own_parity += 1
                 score += 10.0 ** (my_cnt - 1)
             elif opp_cnt > 0 and my_cnt == 0:
                 if opp_cnt == k - 1:
@@ -216,9 +222,14 @@ class ConnectKState(GameState):
                     er, ec = divmod(empty_idx, cols)
                     if rows - 1 - heights[ec] == er:
                         opp_playable += 1
+                    elif rows % 2 == 0:
+                        r_bottom = rows - 1 - er
+                        if (opp == 1 and r_bottom % 2 == 0) or (opp == -1 and r_bottom % 2 == 1):
+                            opp_parity += 1
                 score -= (10.0 ** (opp_cnt - 1)) * 1.15
 
         score += own_playable * 65.0 - opp_playable * 80.0
+        score += own_parity * 24.0 - opp_parity * 28.0
         if own_threats >= 2:
             score += 400.0
         if opp_threats >= 2:

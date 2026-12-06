@@ -518,7 +518,11 @@ class AlphaBetaAgent(BaseAgent):
             remaining.sort(
                 key=lambda action: history.get(repr(action), 0), reverse=True
             )
-        return tt_moves + killer_moves + counter_moves + remaining
+        combined = tt_moves + killer_moves + counter_moves + remaining
+        # Progressive move-beam cap on giant branching internal nodes (e.g. 9x9 Gomoku)
+        if ply > 0 and len(combined) > 26:
+            return combined[:22]
+        return combined
 
     def _record_killer(self, ply: int, action: Any) -> None:
         slots = self._killers.setdefault(ply, [])
