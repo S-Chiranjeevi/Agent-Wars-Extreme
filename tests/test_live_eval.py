@@ -119,3 +119,70 @@ def test_evaluate_live_board_is_deterministic_under_parallel_search():
             )
         )
     assert results == [expected] * len(results)
+
+
+def test_bitboard_and_tuple_eval_parity():
+    import random
+    from agentwars.games.live_game import LiveGameState
+
+    rng = random.Random(42)
+    for _ in range(30):
+        b = [rng.choice((-1, 0, 0, 1)) for _ in range(36)]
+        s = LiveGameState(rows=6, cols=6, win_k=4, board=tuple(b), player=1)
+        if s.is_terminal():
+            continue
+        score_bb = evaluate_live_board(
+            s.board,
+            6,
+            6,
+            4,
+            1,
+            s._windows,
+            own_bits=s._plus_bits,
+            opp_bits=s._minus_bits,
+            window_masks=s._window_masks,
+        )
+        score_tup = evaluate_live_board(s.board, 6, 6, 4, 1, s._windows)
+        assert score_bb == score_tup
+
+
+def test_zobrist_incremental_consistency_transposition_and_uniqueness():
+    import random
+    from agentwars.games.live_game import LiveGameState
+
+    # 1. Transposition equivalence: (0 -> 4 -> 8) == (8 -> 4 -> 0)
+    s_a = LiveGameState(3, 3, 3).apply_action(0).apply_action(4).apply_action(8)
+    s_b = LiveGameState(3, 3, 3).apply_action(8).apply_action(4).apply_action(0)
+    assert s_a.zobrist_hash() == s_b.zobrist_hash()
+    assert s_a.state_key() == s_b.state_key()
+
+    # 2. Incremental apply_action (including pass -1) must match fresh construction
+    rng = random.Random(99)
+    seen_hashes: dict[int, object] = {}
+    for _ in range(25):
+        cur = LiveGameState(rows=5, cols=5, win_k=4)
+        for step in range(10):
+            if cur.is_terminal():
+                break
+            fresh = LiveGameState(
+                rows=cur.rows,
+                cols=cur.cols,
+                win_k=cur.win_k,
+                board=cur.board,
+                player=cur.current_player(),
+                moves_played=cur.moves_played,
+                last_move=cur.last_move,
+                consecutive_passes=cur.consecutive_passes,
+            )
+            assert cur.zobrist_hash() == fresh.zobrist_hash()
+            sk = cur.state_key()
+            zh = cur.zobrist_hash()
+            if zh in seen_hashes:
+                assert seen_hashes[zh] == sk, "Zobrist 64-bit collision detected!"
+            else:
+                seen_hashes[zh] = sk
+
+            if step == 4:
+                cur = cur.apply_action(-1)
+            else:
+                cur = cur.apply_action(rng.choice(cur.legal_actions()))

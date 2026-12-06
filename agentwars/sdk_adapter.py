@@ -45,6 +45,73 @@ def _redact_sensitive(value: Any, depth: int = 0) -> Any:
     return value
 
 
+def _decode_external_action(ext_action: Any, rows: int, cols: int) -> Any:
+    """Decode external SDK action ((r, c), {'row': r, 'col': c}, 'a1', 'r,c', 'pass') to internal."""
+    if isinstance(ext_action, int) and not isinstance(ext_action, bool):
+        return ext_action
+    if isinstance(ext_action, (tuple, list)) and len(ext_action) == 2:
+        r, c = ext_action
+        if isinstance(r, int) and isinstance(c, int) and cols > 0 and 0 <= r < rows and 0 <= c < cols:
+            return r * cols + c
+    if isinstance(ext_action, dict):
+        r = ext_action.get("row", ext_action.get("r", ext_action.get("y")))
+        c = ext_action.get("col", ext_action.get("c", ext_action.get("x")))
+        if isinstance(r, int) and isinstance(c, int) and cols > 0 and 0 <= r < rows and 0 <= c < cols:
+            return r * cols + c
+    if isinstance(ext_action, str):
+        s = ext_action.strip().lower()
+        if s in ("pass", "-1", "none"):
+            return -1
+        if s.isdigit() or (s.startswith("-") and s[1:].isdigit()):
+            return int(s)
+        for sep in (",", " "):
+            if sep in s:
+                parts = [p.strip() for p in s.split(sep) if p.strip()]
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    r, c = int(parts[0]), int(parts[1])
+                    if cols > 0 and 0 <= r < rows and 0 <= c < cols:
+                        return r * cols + c
+        if len(s) >= 2 and "a" <= s[0] <= "z" and s[1:].isdigit():
+            c = ord(s[0]) - ord("a")
+            r = int(s[1:]) - 1
+            if cols > 0 and 0 <= r < rows and 0 <= c < cols:
+                return r * cols + c
+    return ext_action
+
+
+def _build_action_codec(
+    state: GameState, valid_actions: list[Any]
+) -> tuple[list[Any], dict[Any, Any], dict[Any, Any]]:
+    """Map external valid_actions <-> internal state actions when formats differ."""
+    legal = state.legal_actions()
+    if legal:
+        try:
+            legal_set = set(legal)
+            if all(a in legal_set for a in valid_actions):
+                identity = {a: a for a in valid_actions}
+                return list(valid_actions), identity, identity
+        except TypeError:
+            pass
+
+    rows = getattr(state, "rows", getattr(state, "size", 0))
+    cols = getattr(state, "cols", getattr(state, "size", 0))
+    internal_valid: list[Any] = []
+    int_to_ext: dict[Any, Any] = {}
+    ext_to_int: dict[Any, Any] = {}
+
+    for idx, ext_act in enumerate(valid_actions):
+        dec = _decode_external_action(ext_act, rows, cols)
+        if dec not in int_to_ext:
+            internal_valid.append(dec)
+            int_to_ext[dec] = ext_act
+        try:
+            ext_to_int[ext_act] = dec
+        except TypeError:
+            ext_to_int[idx] = dec
+
+    return internal_valid, int_to_ext, ext_to_int
+
+
 class CompetitionRunner:
     """Crash-proof wrapper around any BaseAgent for live competition matches."""
 
@@ -112,13 +179,15 @@ class CompetitionRunner:
 
     def _decide(
         self, raw_state: Any, valid_actions: list[Any], turn_budget: float
-    ) -> tuple[Any, Optional[Hashable], int]:
+    ) -> tuple[Any, Any, Optional[Hashable], int]:
         try:
             state = self.parser(raw_state)
-            action = self.agent.choose_action(
-                state, valid_actions=valid_actions, time_limit=turn_budget
+            internal_valid, int_to_ext, _ = _build_action_codec(state, valid_actions)
+            internal_action = self.agent.choose_action(
+                state, valid_actions=internal_valid, time_limit=turn_budget
             )
-            return action, state.state_key(), state.current_player()
+            external_action = int_to_ext.get(internal_action, valid_actions[0])
+            return external_action, internal_action, state.state_key(), state.current_player()
         finally:
             self._busy_lock.release()
 
@@ -168,7 +237,7 @@ class CompetitionRunner:
             )
             submitted = True
             try:
-                action, state_key, player = future.result(
+                action, internal_action, state_key, player = future.result(
                     timeout=max(0.05, turn_budget + self.hard_timeout_slack)
                 )
             except concurrent.futures.TimeoutError:
@@ -191,9 +260,10 @@ class CompetitionRunner:
                     fallback,
                 )
                 action = fallback
+                internal_action = fallback
 
             if state_key is not None:
-                self._history.append((state_key, action, player))
+                self._history.append((state_key, internal_action, player))
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self._record_turn_log(raw_state, valid_actions, action, player, elapsed_ms)

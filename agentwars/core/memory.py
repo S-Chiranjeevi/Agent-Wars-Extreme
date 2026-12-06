@@ -30,6 +30,18 @@ class ActionStats:
             return 0.5
         return (self.wins + 0.5 * self.draws) / total
 
+    def wilson_lower_bound(self, z: float = 1.645) -> float:
+        """Return the Wilson score lower confidence bound on win rate."""
+        n = self.visits
+        if n <= 0:
+            return 0.0
+        p = self.win_rate()
+        z2 = z * z
+        denom = 1.0 + z2 / n
+        center = p + z2 / (2.0 * n)
+        rad = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)
+        return max(0.0, (center - rad) / denom)
+
     def score_bias(self) -> float:
         """Return a bounded heuristic bias for winning lines and mistakes."""
         if self.visits == 0 and self.penalty == 0.0 and self.opening_bonus == 0.0:
@@ -286,8 +298,9 @@ class ExperienceMemory:
         legal_actions: list[Any],
         min_visits: int = 3,
         min_win_rate: float = 0.55,
+        z: float = 1.645,
     ) -> Optional[Any]:
-        """Return a proven opening book move in <1ms using UCB scoring, or None."""
+        """Return a proven opening book move in <1ms using Wilson-bounded UCB, or None."""
         if not legal_actions:
             return None
 
@@ -313,14 +326,18 @@ class ExperienceMemory:
                 continue
             if stats.visits < min_visits:
                 continue
-            wr = stats.win_rate()
-            if wr < min_win_rate:
+            lb = stats.wilson_lower_bound(z=z)
+            if lb < min_win_rate:
                 continue
-            if stats.penalty >= 15.0 or (stats.losses >= 2 and stats.wins == 0):
+            if (
+                stats.wins == 0
+                and stats.draws == 0
+                and (stats.penalty >= 15.0 or stats.losses >= 2)
+            ) or (stats.losses >= 3 and stats.win_rate() < 0.25):
                 continue
 
             ucb_score = (
-                wr
+                lb
                 + 0.25 * math.sqrt(log_total / stats.visits)
                 + stats.opening_bonus * 0.01
             )

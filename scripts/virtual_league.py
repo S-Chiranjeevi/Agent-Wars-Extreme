@@ -17,8 +17,8 @@ from agentwars.core.baselines import GreedyHeuristicAgent, RandomAgent
 from agentwars.core.mcts import MCTSAgent
 from agentwars.core.memory import ExperienceMemory
 from agentwars.core.minimax import AlphaBetaAgent
-from agentwars.games.breakthrough import BreakthroughState
 from agentwars.games.connect_k import ConnectKState
+from agentwars.games.breakthrough import BreakthroughState
 from agentwars.games.dots_and_boxes import DotsAndBoxesState
 from agentwars.games.live_game import LiveGameState
 from agentwars.games.mancala import MancalaState
