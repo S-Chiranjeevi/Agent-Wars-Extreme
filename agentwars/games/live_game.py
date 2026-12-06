@@ -134,7 +134,20 @@ class LiveGameState(GameState):
             self._plus_bits, self._minus_bits = bitboards
 
     def state_key(self) -> Hashable:
-        return (self.board, self._player, self.consecutive_passes)
+        # The bitboards encode every cell while avoiding a full board-tuple
+        # hash at each transposition-table lookup. Keep rule and turn metadata
+        # in the key so no semantically distinct states can alias.
+        return (
+            self.rows,
+            self.cols,
+            self.win_k,
+            self._plus_bits,
+            self._minus_bits,
+            self._player,
+            self.moves_played,
+            self.last_move,
+            self.consecutive_passes,
+        )
 
     def current_player(self) -> int:
         return self._player
