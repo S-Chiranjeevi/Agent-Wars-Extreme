@@ -44,11 +44,12 @@ _LIVE_SIZES: tuple[tuple[str, int, int, int], ...] = (
 
 
 def make_multi_live_symmetry_fn() -> Callable[[Hashable, Any], tuple[Hashable, Any]]:
-    """Canonicalize 3x3, 4x4, 5x5, and 6x6 LiveGameState keys using D4 symmetry."""
+    """Canonicalize 3x3..6x6 LiveGameState (D4) and 6x7 ConnectKState (mirror) keys."""
     by_len = {
         rows * cols: make_grid_symmetry_fn(rows, cols, action_mode="cell")
         for _, rows, cols, _ in _LIVE_SIZES
     }
+    by_len[42] = make_grid_symmetry_fn(6, 7, action_mode="col")
 
     def canonicalize(state_key: Hashable, action: Any) -> tuple[Hashable, Any]:
         if (
@@ -68,13 +69,14 @@ def _game_specs(
     game: str,
 ) -> tuple[list[tuple[str, Callable[[], GameState]]], Callable[[Hashable, Any], tuple[Hashable, Any]]]:
     if game == "all":
-        specs = [
+        specs: list[tuple[str, Callable[[], GameState]]] = [
             (
                 label,
                 (lambda r=r, c=c, k=k: LiveGameState(rows=r, cols=c, win_k=k)),
             )
             for label, r, c, k in _LIVE_SIZES
         ]
+        specs.append(("connect4", lambda: ConnectKState(rows=6, cols=7, win_k=4)))
         return specs, make_multi_live_symmetry_fn()
     if game == "live":
         return [("live3", lambda: LiveGameState(rows=3, cols=3, win_k=3))], make_grid_symmetry_fn(3, 3, "cell")
@@ -97,7 +99,7 @@ def train_selfplay(
     greedy_games: int = 8,
     mcts_games: int = 6,
     selfplay_games: int = 6,
-    max_depth: int = 5,
+    max_depth: int = 6,
     time_limit: float = 0.08,
     max_entries: int = 2000,
     eval_games: int = 6,
@@ -194,7 +196,7 @@ def main() -> None:
     parser.add_argument("--greedy-games", type=int, default=8)
     parser.add_argument("--mcts-games", type=int, default=6)
     parser.add_argument("--selfplay-games", type=int, default=6)
-    parser.add_argument("--max-depth", type=int, default=5)
+    parser.add_argument("--max-depth", type=int, default=6)
     parser.add_argument("--time-limit", type=float, default=0.08)
     parser.add_argument("--max-entries", type=int, default=2000)
     parser.add_argument("--eval-games", type=int, default=6)

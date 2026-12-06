@@ -275,10 +275,18 @@ def run_virtual_league(
         key=lambda row: row["elo"],
         reverse=True,
     )
+    summary = {
+        "top_agent": leaderboard[0]["name"] if leaderboard else None,
+        "top_elo": leaderboard[0]["elo"] if leaderboard else 1200.0,
+        "max_p95_ms": max((r["p95_ms"] for r in leaderboard), default=0.0),
+        "max_p99_ms": max((r["p99_ms"] for r in leaderboard), default=0.0),
+        "zero_timeout_compliant": all(r["max_ms"] < 3550.0 for r in leaderboard),
+    }
     return {
         "brackets": [name for name, _ in bracket_list],
         "leaderboard": leaderboard,
         "matches": match_records,
+        "summary": summary,
     }
 
 

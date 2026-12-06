@@ -247,6 +247,20 @@ HTML_PAGE = """<!doctype html>
       <div class="board" id="board"></div>
     </div>
   </div>
+
+  <div class="card" style="margin-top:16px">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <h3 style="margin:0">Elo Gauntlet &amp; Latency Telemetry</h3>
+      <button id="eloBtn" onclick="loadElo()">Refresh Elo</button>
+    </div>
+    <div class="status" id="eloStatus">Click Refresh Elo to run virtual league telemetry.</div>
+    <table>
+      <thead>
+        <tr><th>Agent</th><th>Elo</th><th>W-D-L</th><th>Avg ms</th><th>p95 ms</th><th>p99 ms</th><th>Max ms</th></tr>
+      </thead>
+      <tbody id="eloBody"></tbody>
+    </table>
+  </div>
 </div>
 
 <script>
@@ -299,13 +313,61 @@ async function runCompetition() {
     document.getElementById('runStatus').textContent =
       `Completed ${data.game_label} vs ${data.opponent} (${data.rounds.length} rounds).`;
     renderBoard(data.sample);
-    await refreshStatus();
+    await async function loadElo(forceRefresh = true) {
+  const btn = document.getElementById('eloBtn');
+  btn.disabled = true;
+  document.getElementById('eloStatus').textContent = 'Running Elo gauntlet...';
+  try {
+    const r = await fetch(`/api/elo?refresh=${forceRefresh ? 'true' : 'false'}`);
+    const d = await r.json();
+    const tbody = document.getElementById('eloBody');
+    tbody.innerHTML = '';
+    for (const row of d.leaderboard || []) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${row.name}</td><td>${row.elo}</td><td>${row.wins}-${row.draws}-${row.losses}</td><td>${row.avg_ms}</td><td>${row.p95_ms}</td><td>${row.p99_ms}</td><td>${row.max_ms}</td>`;
+      tbody.appendChild(tr);
+    }
+    const s = d.summary || {};
+    document.getElementById('eloStatus').textContent =
+      `Top: ${s.top_agent || '-'} (${s.top_elo || 1200}) | Zero-Timeout (<3.55s): ${s.zero_timeout_compliant}`;
   } finally {
     btn.disabled = false;
   }
 }
 
 refreshStatus();
+loadElo(false);
+setInterval(() => loadElo(false), 10000);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function loadElo(forceRefresh = true) {
+  const btn = document.getElementById('eloBtn');
+  btn.disabled = true;
+  document.getElementById('eloStatus').textContent = 'Running Elo gauntlet...';
+  try {
+    const r = await fetch(`/api/elo?refresh=${forceRefresh ? 'true' : 'false'}`);
+    const d = await r.json();
+    const tbody = document.getElementById('eloBody');
+    tbody.innerHTML = '';
+    for (const row of d.leaderboard || []) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${row.name}</td><td>${row.elo}</td><td>${row.wins}-${row.draws}-${row.losses}</td><td>${row.avg_ms}</td><td>${row.p95_ms}</td><td>${row.p99_ms}</td><td>${row.max_ms}</td>`;
+      tbody.appendChild(tr);
+    }
+    const s = d.summary || {};
+    document.getElementById('eloStatus').textContent =
+      `Top: ${s.top_agent || '-'} (${s.top_elo || 1200}) | Zero-Timeout (<3.55s): ${s.zero_timeout_compliant}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+refreshStatus();
+loadElo(false);
+setInterval(() => loadElo(false), 10000);
 </script>
 </body>
 </html>
@@ -343,7 +405,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 }
             )
         elif self.path.startswith("/api/elo"):
-            self._send_json(get_elo())
+            refresh = "refresh=true" in self.path
+            self._send_json(get_elo(refresh=refresh))
         elif self.path.startswith("/api/history"):
             self._send_json(load_match_history_summary())
         else:
@@ -362,7 +425,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
             )
             self._send_json(res)
         elif self.path.startswith("/api/elo"):
-            self._send_json(get_elo())
+            refresh = "refresh=true" in self.path
+            self._send_json(get_elo(refresh=refresh))
         elif self.path.startswith("/api/history"):
             self._send_json(load_match_history_summary())
         else:

@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 
 from agentwars.core.baselines import GreedyHeuristicAgent, RandomAgent
+from agentwars.games.connect_k import ConnectKState
 from agentwars.games.live_game import LiveGameState
+from scripts.benchmark_suite import run_auto_tuner
 from scripts.train_selfplay import make_multi_live_symmetry_fn, train_selfplay
 from scripts.virtual_league import percentile, run_virtual_league, update_elo
 from scripts.web_arena import get_elo, get_history, index, load_match_history_summary
@@ -56,7 +58,7 @@ def test_train_selfplay_multi_size_book(tmp_path):
     raw = json.loads(open(book_path, "r", encoding="utf-8").read())
     assert len(raw) == len(mem)
 
-    # Verify multi-size symmetry canonicalization covers 3x3, 4x4, 5x5, 6x6
+    # Verify multi-size symmetry canonicalization covers 3x3, 4x4, 5x5, 6x6 + Connect4 (6x7)
     sym = make_multi_live_symmetry_fn()
     for n in (3, 4, 5, 6):
         s = LiveGameState(rows=n, cols=n, win_k=min(n, 4)).apply_action(0)
@@ -64,6 +66,29 @@ def test_train_selfplay_multi_size_book(tmp_path):
         k1, _ = sym(s.state_key(), 0)
         k2, _ = sym(s_rot.state_key(), n - 1)
         assert k1 == k2
+
+    c4_l = ConnectKState(6, 7, 4).apply_action(0)
+    c4_r = ConnectKState(6, 7, 4).apply_action(6)
+    ck1, _ = sym(c4_l.state_key(), 1)
+    ck2, _ = sym(c4_r.state_key(), 5)
+    assert ck1 == ck2
+
+
+def test_auto_tuner_spsa_and_grid_outputs_json(tmp_path):
+    out_file = tmp_path / "tuned_params.json"
+    cfg = run_auto_tuner(
+        output_path=out_file,
+        iterations=1,
+        games_per_eval=2,
+        time_limit=0.03,
+    )
+    assert out_file.exists()
+    loaded = json.loads(out_file.read_text(encoding="utf-8"))
+    assert "mcts" in loaded and "hybrid" in loaded and "alphabeta" in loaded
+    assert "exploration" in loaded["mcts"] and "rollout_depth" in loaded["mcts"]
+    assert "mcts_branch_threshold" in loaded["hybrid"] and "endgame_threshold" in loaded["hybrid"]
+    assert "max_depth" in loaded["alphabeta"] and "aspiration_window" in loaded["alphabeta"]
+    assert cfg == loaded
 
 
 def test_web_arena_telemetry_endpoints(tmp_path, monkeypatch):
