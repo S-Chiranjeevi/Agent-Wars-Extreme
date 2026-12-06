@@ -12,24 +12,41 @@ from agentwars.games.othello import OthelloState
 
 
 def test_mcts_rollout_prefers_an_immediate_connect_k_win():
-    state = ConnectKState(
-        rows=4,
-        cols=4,
-        win_k=3,
-        board=(
-            0, 0, 0, 0,
-            0, 0, 0, 0,
-            0, 0, 0, 0,
-            1, 1, 0, 0,
-        ),
-        heights=(1, 1, 0, 0),
-        player=1,
-        moves_played=2,
-        last_move=(3, 1),
-    )
+    class TracedConnectK(ConnectKState):
+        def __init__(self):
+            super().__init__(
+                rows=4,
+                cols=4,
+                win_k=3,
+                board=(
+                    0, 0, 0, 0,
+                    0, 0, 0, 0,
+                    0, 0, 0, 0,
+                    1, 1, 0, 0,
+                ),
+                heights=(1, 1, 0, 0),
+                player=1,
+                moves_played=2,
+                last_move=(3, 1),
+            )
+            self.applied_actions = []
+
+        def apply_action(self, action):
+            self.applied_actions.append(action)
+            return super().apply_action(action)
+
+    class LastChoice:
+        @staticmethod
+        def choice(actions):
+            return actions[-1]
+
+    state = TracedConnectK()
     mcts = MCTSAgent(seed=7)
+    mcts._rng = LastChoice()
+    mcts.rollout_depth = 1
 
     assert mcts._simulate(state, root_player=1) == 1
+    assert state.applied_actions[-1] == 2
 
 
 def test_mcts_beats_random_on_othello_6x6():

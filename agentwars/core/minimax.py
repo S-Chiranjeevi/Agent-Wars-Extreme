@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import OrderedDict
 from typing import Any, Hashable, Optional
 
 from agentwars.core.base import BaseAgent, GameState
@@ -37,7 +38,7 @@ class AlphaBetaAgent(BaseAgent):
         self.memory = memory if memory is not None else ExperienceMemory()
 
         # Transposition table: key -> (depth, flag, value, best_action)
-        self._tt: dict[Hashable, tuple[int, int, float, Any]] = {}
+        self._tt: OrderedDict[Hashable, tuple[int, int, float, Any]] = OrderedDict()
         # Killer moves per ply: ply -> [action1, action2]
         self._killers: dict[int, list[Any]] = {}
         # History heuristic: action_repr -> score (aged between moves)
@@ -76,7 +77,8 @@ class AlphaBetaAgent(BaseAgent):
             self._record_search(start, completed_depth)
             return actions[0]
 
-        budget = max(0.0, time_limit - 0.05)
+        safety_buffer = min(0.15, max(0.05, time_limit * 0.05))
+        budget = max(0.0, time_limit - safety_buffer)
         self._deadline = start + budget
         self._root_player = state.current_player()
 
@@ -106,27 +108,33 @@ class AlphaBetaAgent(BaseAgent):
         # 3. Root forced-defense filter: eliminate moves that allow opponent
         #    an immediate 1-ply win on the very next turn (when safe moves exist).
         non_losing: list[Any] = []
-        for act in candidate_actions:
-            if time.perf_counter() >= self._deadline:
-                break
-            nxt = state.apply_action(act)
-            if nxt.is_terminal():
-                non_losing.append(act)
-                continue
-            opp = nxt.current_player()
-            if opp == self._root_player:
-                non_losing.append(act)
-                continue
-            opp_wins = False
-            for opp_act in nxt.order_actions(nxt.legal_actions()):
+        threat_probe = getattr(state, "has_immediate_winning_move", None)
+        if callable(threat_probe) and not threat_probe(-self._root_player):
+            # No opponent line can become an immediate threat after our move,
+            # so avoid a quadratic defense scan on large open boards.
+            non_losing = candidate_actions
+        else:
+            for act in candidate_actions:
                 if time.perf_counter() >= self._deadline:
                     break
-                after_opp = nxt.apply_action(opp_act)
-                if after_opp.is_terminal() and after_opp.winner() == opp:
-                    opp_wins = True
-                    break
-            if not opp_wins:
-                non_losing.append(act)
+                nxt = state.apply_action(act)
+                if nxt.is_terminal():
+                    non_losing.append(act)
+                    continue
+                opp = nxt.current_player()
+                if opp == self._root_player:
+                    non_losing.append(act)
+                    continue
+                opp_wins = False
+                for opp_act in nxt.order_actions(nxt.legal_actions()):
+                    if time.perf_counter() >= self._deadline:
+                        break
+                    after_opp = nxt.apply_action(opp_act)
+                    if after_opp.is_terminal() and after_opp.winner() == opp:
+                        opp_wins = True
+                        break
+                if not opp_wins:
+                    non_losing.append(act)
 
         search_actions = non_losing if non_losing else candidate_actions
         if len(search_actions) == 1:
@@ -197,10 +205,11 @@ class AlphaBetaAgent(BaseAgent):
         if old_entry is not None:
             if depth >= old_entry[0]:
                 self._tt[key] = (depth, flag, value, best_act)
+            self._tt.move_to_end(key)
             return
         if len(self._tt) >= self.tt_capacity:
-            # O(1) FIFO eviction of oldest entry so fresh positions keep caching
-            del self._tt[next(iter(self._tt))]
+            # Keep recently searched subtrees across turns; evict the stalest entry.
+            self._tt.popitem(last=False)
         self._tt[key] = (depth, flag, value, best_act)
 
     def _search_root(
@@ -270,7 +279,7 @@ class AlphaBetaAgent(BaseAgent):
         prev_action: Any = None,
     ) -> float:
         self._nodes += 1
-        if (self._nodes & 255) == 0:
+        if (self._nodes & 63) == 0:
             self._check_time()
 
         player = state.current_player()
@@ -292,6 +301,7 @@ class AlphaBetaAgent(BaseAgent):
         tt_entry = self._tt.get(key)
         tt_move = None
         if tt_entry is not None:
+            self._tt.move_to_end(key)
             tt_depth, tt_flag, tt_val, tt_move = tt_entry
             if tt_depth >= depth:
                 if tt_flag == EXACT:
