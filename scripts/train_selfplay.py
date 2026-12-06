@@ -226,4 +226,47 @@ if __name__ == "__main__":
     main()
 
 
-train = train_selfplay
+def train(
+    game: str = "live5",
+    output_path: str = DEFAULT_BOOK_PATH,
+    epochs: Optional[int] = None,
+    games_per_epoch: Optional[int] = None,
+    greedy_games: int = 12,
+    mcts_games: int = 8,
+    selfplay_games: int = 10,
+    max_depth: int = 5,
+    time_limit: float = 0.12,
+    max_entries: int = 2000,
+    eval_games: int = 10,
+) -> ExperienceMemory:
+    if epochs is not None and games_per_epoch is not None:
+        greedy_games = max(1, games_per_epoch)
+        mcts_games = max(1, games_per_epoch)
+        selfplay_games = max(1, games_per_epoch * epochs)
+    if game == "all":
+        mem = ExperienceMemory(filepath=None, board_shape=(3, 3), action_mode="cell")
+        for g in ("live", "live5"):
+            sub = train_selfplay(
+                game=g,
+                output_path=output_path,
+                greedy_games=greedy_games,
+                mcts_games=mcts_games,
+                selfplay_games=selfplay_games,
+                max_depth=max_depth,
+                time_limit=time_limit,
+                max_entries=max_entries,
+                eval_games=eval_games,
+            )
+            mem = sub
+        return mem
+    return train_selfplay(
+        game=game,
+        output_path=output_path,
+        greedy_games=greedy_games,
+        mcts_games=mcts_games,
+        selfplay_games=selfplay_games,
+        max_depth=max_depth,
+        time_limit=time_limit,
+        max_entries=max_entries,
+        eval_games=eval_games,
+    )

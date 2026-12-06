@@ -22,6 +22,28 @@ from agentwars.core.memory import ExperienceMemory
 
 logger = logging.getLogger("agentwars.sdk")
 
+_SENSITIVE_KEYS = {"token", "access_token", "api_token", "api_key", "secret", "password", "authorization", "credential"}
+
+
+def _redact_sensitive(value: Any, depth: int = 0) -> Any:
+    """Copy SDK payloads while removing credential-like fields before logging."""
+    if depth >= 12:
+        return "<maximum nesting reached>"
+    if isinstance(value, dict):
+        redacted = {}
+        for key, child in value.items():
+            normalized = str(key).lower().replace("-", "_")
+            if normalized in _SENSITIVE_KEYS or any(
+                marker in normalized for marker in ("api_key", "token", "password", "secret", "authorization")
+            ):
+                redacted[key] = "<redacted>"
+            else:
+                redacted[key] = _redact_sensitive(child, depth + 1)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [_redact_sensitive(item, depth + 1) for item in value[:10000]]
+    return value
+
 
 class CompetitionRunner:
     """Crash-proof wrapper around any BaseAgent for live competition matches."""
@@ -78,8 +100,8 @@ class CompetitionRunner:
     ) -> None:
         self._turn_logs.append(
             {
-                "state": raw_state,
-                "raw_state": raw_state,
+                "state": _redact_sensitive(raw_state),
+                "raw_state": _redact_sensitive(raw_state),
                 "valid_actions": list(valid_actions),
                 "action": action,
                 "player": player,
@@ -151,10 +173,9 @@ class CompetitionRunner:
             except concurrent.futures.TimeoutError:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 logger.error(
-                    "Hard timeout exceeded (%.1f ms); returning fallback=%r | raw_state=%r",
+                    "Hard timeout exceeded (%.1f ms); returning fallback=%r",
                     elapsed_ms,
                     fallback,
-                    raw_state,
                 )
                 self._record_turn_log(
                     raw_state, valid_actions, fallback, self.my_player, elapsed_ms
@@ -176,11 +197,10 @@ class CompetitionRunner:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self._record_turn_log(raw_state, valid_actions, action, player, elapsed_ms)
             logger.info(
-                "Turn complete | move=%r | elapsed_ms=%.2f | budget_s=%.2f | raw_state=%r",
+                "Turn complete | move=%r | elapsed_ms=%.2f | budget_s=%.2f",
                 action,
                 elapsed_ms,
                 turn_budget,
-                raw_state,
             )
             return action
         except Exception as exc:
