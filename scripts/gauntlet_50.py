@@ -13,7 +13,7 @@ if str(REPO_ROOT) not in sys.path:
 from agentwars.arena import run_arena
 from agentwars.core.hybrid import HybridPortfolioAgent
 from agentwars.core.memory import ExperienceMemory
-from agentwars.core.opponents import build_50_opponents
+from agentwars.core.opponents import build_50_opponents, build_elite_50_opponents
 from agentwars.games.breakthrough import BreakthroughState
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.dots_and_boxes import DotsAndBoxesState
@@ -22,11 +22,25 @@ from agentwars.games.mancala import MancalaState
 from agentwars.games.nim import NimState
 from agentwars.games.othello import OthelloState
 
+ALL_GAMES = (
+    "live3",
+    "live5",
+    "gomoku9",
+    "connect4",
+    "connect7",
+    "othello",
+    "breakthrough",
+    "dotsboxes",
+    "mancala",
+    "nim",
+)
+
 
 def make_factory(game: str):
     factories = {
         "live3": lambda: LiveGameState(3, 3, 3),
         "live5": lambda: LiveGameState(5, 5, 4),
+        "gomoku9": lambda: LiveGameState(9, 9, 5),
         "connect4": lambda: ConnectKState(6, 7, 4),
         "connect7": lambda: ConnectKState(7, 9, 5),
         "othello": lambda: OthelloState(6),
@@ -46,11 +60,13 @@ def run_gauntlet(
     games_per_bot: int = 2,
     time_limit: float = 0.08,
     memory_path: str = "data/live_memory.json",
+    elite: bool = False,
 ) -> dict[str, float]:
     factory = make_factory(game)
     mem = ExperienceMemory(memory_path)
     champion = HybridPortfolioAgent(name="HybridChampion", max_depth=16, memory=mem)
-    opponents = build_50_opponents()
+    opponents = build_elite_50_opponents() if elite else build_50_opponents()
+    tier = "ELITE-50" if elite else "50-BOT"
 
     last_wr = 0.0
     for rnd in range(1, rounds + 1):
@@ -83,7 +99,7 @@ def run_gauntlet(
         last_wr = (tot_w + 0.5 * tot_d) / max(1, total_games)
         mean_ms = sum(avg_latencies) / max(1, len(avg_latencies))
         print(
-            f"Gauntlet Round {rnd}/{rounds} [{game} vs 50 bots, {total_games} games]: "
+            f"{tier} Round {rnd}/{rounds} [{game}, {total_games} games]: "
             f"W={tot_w} D={tot_d} L={tot_l} | WinRate={last_wr:.1%} | "
             f"avg={mean_ms:.2f}ms max={max_lat:.2f}ms | mem_states={len(mem)}"
         )
@@ -97,17 +113,22 @@ if __name__ == "__main__":
     parser.add_argument(
         "--game",
         default="connect4",
-        choices=["live3", "live5", "connect4", "connect7", "othello", "breakthrough", "dotsboxes", "mancala", "nim"],
+        choices=list(ALL_GAMES) + ["all"],
     )
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--games-per-bot", type=int, default=2)
     parser.add_argument("--time-limit", type=float, default=0.08)
     parser.add_argument("--memory", default="data/live_memory.json")
+    parser.add_argument("--elite", action="store_true", help="Use 50 Elite opponents")
     args = parser.parse_args()
-    run_gauntlet(
-        game=args.game,
-        rounds=args.rounds,
-        games_per_bot=args.games_per_bot,
-        time_limit=args.time_limit,
-        memory_path=args.memory,
-    )
+
+    targets = ALL_GAMES if args.game == "all" else (args.game,)
+    for g in targets:
+        run_gauntlet(
+            game=g,
+            rounds=args.rounds,
+            games_per_bot=args.games_per_bot,
+            time_limit=args.time_limit,
+            memory_path=args.memory,
+            elite=args.elite,
+        )
