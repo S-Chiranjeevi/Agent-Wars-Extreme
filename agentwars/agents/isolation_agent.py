@@ -32,7 +32,14 @@ from agentwars.games.isolation_eval import (
     survival_capacity,
     voronoi_territory,
 )
-from agentwars.agents.isolation_bomb import best_bomb_countdown, should_contest_bomb_pickup
+from agentwars.agents.isolation_bomb import (
+    best_bomb_countdown,
+    can_escape_own_bomb,
+    counter_bomb_safe_moves,
+    should_contest_bomb_pickup,
+)
+
+INNER_7X7_MASK = sum(1 << (r * 9 + c) for r in range(1, 8) for c in range(1, 8))
 
 _EXACT = 0
 _LOWER = 1
@@ -135,10 +142,12 @@ class IsolationOpponentModel:
 
     def reset(self) -> None:
         self.prev_opp_pos: Optional[int] = None
+        self.prev_my_pos: Optional[int] = None
         self.prev_turn: int = -1
         self.observations: int = 0
         self.approach_events: int = 0
         self.bomb_rushes: int = 0
+        self.mirror_events: int = 0
 
     def observe(self, obs: IsolationObservation, prev_pickup_active: bool) -> None:
         if obs.opp_pos is not None:
@@ -152,10 +161,13 @@ class IsolationOpponentModel:
                     self.approach_events += 1
                 if prev_pickup_active and chebyshev_dist(obs.opp_pos, CENTER_CELL) < chebyshev_dist(self.prev_opp_pos, CENTER_CELL):
                     self.bomb_rushes += 1
+                if self.prev_my_pos is not None and obs.opp_pos == 80 - obs.my_pos:
+                    self.mirror_events += 1
             self.prev_opp_pos = obs.opp_pos
             self.prev_turn = obs.turn
         else:
             self.prev_opp_pos = None
+        self.prev_my_pos = obs.my_pos
 
     def profile(self) -> tuple[float, float]:
         """Return adaptive (worst_weight, vor_scale) tuned to observed opponent style."""
@@ -163,9 +175,9 @@ class IsolationOpponentModel:
             return 0.65, 12.0
         agg = self.approach_events / self.observations
         if agg >= 0.55:
-            return 0.68, 13.0
+            return 0.72, 13.5
         if agg <= 0.25:
-            return 0.55, 12.0
+            return 0.56, 12.0
         return 0.65, 12.0
 
 
@@ -592,6 +604,19 @@ class IsolationMasterAgent(BaseAgent):
             return False
         return st.wins == 0 and st.draws == 0 and st.losses >= 2 and st.penalty >= 30.0
 
+    def _learned_pattern_bias(self, key: Hashable, action: Any) -> float:
+        """Return caution signal for proven (>=2 loss) D4 local patterns without noisy 1-loss over-banning."""
+        bucket = self.memory._table.get(repr(key))
+        if not bucket:
+            return 0.0
+        st = bucket.get(str(action)) or bucket.get(repr(action))
+        if st is None:
+            return 0.0
+        if st.wins == 0 and st.draws == 0 and st.losses >= 2:
+            return -35.0
+        bias = st.score_bias()
+        return max(-10.0, bias * 0.35) if bias < 0.0 else min(1.5, bias * 0.08)
+
     def _check_time(self) -> None:
         if time.perf_counter() >= self._deadline:
             raise _SearchTimeout()
@@ -731,18 +756,37 @@ class IsolationMasterAgent(BaseAgent):
         if not move_actions:
             return best_bomb_act if best_bomb_act is not None else actions[0]
 
-        # 2. Avoid active opponent bomb blasts AND known ExperienceMemory mistakes
+        # 2. Avoid active own/opponent bomb blasts AND known ExperienceMemory mistakes
         root_key = state.state_key()
         safe_moves = list(move_actions)
-        if (
-            state.placed_bomb_cell >= 0
-            and state.placed_bomb_blast_turn < 0
-            and state.turn >= state.placed_bomb_placed_turn + 2
-        ):
+        if state.placed_bomb_cell >= 0:
             blast_mask = BLAST_MASKS[state.placed_bomb_cell]
-            outside_blast = [a for a in safe_moves if not (blast_mask & (1 << a[1]))]
-            if outside_blast:
-                safe_moves = outside_blast
+            if state.placed_bomb_blast_turn >= 0:
+                turns_left = state.placed_bomb_blast_turn - state.turn
+                if turns_left <= 0:
+                    outside_blast = [a for a in safe_moves if not (blast_mask & (1 << a[1]))]
+                    if outside_blast:
+                        safe_moves = outside_blast
+                elif turns_left == 1:
+                    blocked_now = state._blocked_for(my_player) | (1 << my_pos)
+                    escapable = [
+                        a
+                        for a in safe_moves
+                        if not (blast_mask & (1 << a[1]))
+                        or (NEIGHBOR_MASKS[a[1]] & ~blocked_now & ~blast_mask) != 0
+                    ]
+                    if escapable:
+                        safe_moves = escapable
+            else:
+                cb_mask = counter_bomb_safe_moves(state, my_player)
+                if cb_mask:
+                    cb_safe = [a for a in safe_moves if (cb_mask & (1 << a[1]))]
+                    if cb_safe:
+                        safe_moves = cb_safe
+                elif state.turn >= state.placed_bomb_placed_turn + 2:
+                    outside_blast = [a for a in safe_moves if not (blast_mask & (1 << a[1]))]
+                    if outside_blast:
+                        safe_moves = outside_blast
 
         opp_vis_for_pat = opp_pos if opp_visible else None
         if self.memory._table:
@@ -925,8 +969,28 @@ class IsolationMasterAgent(BaseAgent):
             row_score = worst_w * worst + avg_w * avg
             if contest_pickup and my_act[1] == CENTER_CELL:
                 row_score += 24.0
+            if self.belief.opp_model.mirror_events >= 2 and my_act[0] == "move":
+                mr, mc = divmod(my_act[1], 9)
+                if my_player == 1:
+                    row_score += 0.05 * (mr - 4) + 0.02 * (mc - 4)
+                else:
+                    row_score += 0.05 * (mc - 4) - 0.02 * (mr - 4)
             if self.memory._table:
-                row_score += self.memory.get_bias(root_key, my_act) * 0.0001
+                opp_visible_r = (
+                    (VIEW_MASKS[state.pos_a if my_player == 1 else state.pos_b] & (1 << (state.pos_b if my_player == 1 else state.pos_a))) != 0
+                    or state.turn == 1
+                )
+                if opp_visible_r:
+                    row_score += self.memory.get_bias(root_key, my_act) * 0.0001
+                p_k, p_a = canonical_local_pattern(
+                    state.pos_a if my_player == 1 else state.pos_b,
+                    state.obstacles,
+                    state.trails,
+                    state.placed_bomb_cell,
+                    (state.pos_b if my_player == 1 else state.pos_a) if opp_visible_r else None,
+                    my_act,
+                )
+                row_score += self._learned_pattern_bias(p_k, p_a) * 0.25
 
             if row_score > best_row_score:
                 best_row_score = row_score
@@ -1214,6 +1278,7 @@ class IsolationMasterAgent(BaseAgent):
         tr, tc = divmod(target, 9)
         on_edge = tr in (0, 8) or tc in (0, 8)
         in_corner = tr in (0, 8) and tc in (0, 8)
+        inward_deg = (NEIGHBOR_MASKS[target] & passable & INNER_7X7_MASK).bit_count()
 
         score = (
             vor_weight * vor_score
@@ -1229,7 +1294,7 @@ class IsolationMasterAgent(BaseAgent):
         if in_corner:
             score -= 28.0 if cap1 > 16 else 18.0
         elif on_edge:
-            score -= 14.0 if (deg1 <= 4 and cap1 > 16) else 6.0
+            score -= 18.0 if (inward_deg <= 1 and cap1 > 16) else (14.0 if (deg1 <= 4 and cap1 > 16) else 6.0)
 
         # Severe penalties for stepping into low-mobility dead ends / narrowing funnels
         if deg1 == 1:
@@ -1247,22 +1312,28 @@ class IsolationMasterAgent(BaseAgent):
         if raw1 > 0 and cap2 < raw1 * 0.65:
             score -= (raw1 - cap2) * 8.0
 
-        # Soft learned bias from D4-canonicalized ExperienceMemory (caution on losing shapes)
+        # Learned bias & blunder aversion from D4-canonicalized ExperienceMemory
         if self.memory._table:
             p_key, p_act = canonical_local_pattern(
                 my_pos, state.obstacles, state.trails, state.placed_bomb_cell, None, ("move", target)
             )
-            raw_bias = self.memory.get_bias(p_key, p_act)
-            if raw_bias < 0.0:
-                score += max(-15.0, raw_bias * 0.5)
-            elif raw_bias > 0.0:
-                score += min(1.5, raw_bias * 0.08)
+            score += self._learned_pattern_bias(p_key, p_act)
 
-        # Avoid opponent placed bomb blast zone (heavy lethal hazard penalty)
-        if state.placed_bomb_cell >= 0 and state.placed_bomb_blast_turn < 0:
-            if (state.turn - state.placed_bomb_placed_turn) >= 1 and (
-                BLAST_MASKS[state.placed_bomb_cell] & (1 << target)
-            ):
+        # Exact placed bomb blast & escape verification (both own bomb and opponent bomb)
+        if state.placed_bomb_cell >= 0:
+            bmask = BLAST_MASKS[state.placed_bomb_cell]
+            in_blast = bool(bmask & (1 << target))
+            if state.placed_bomb_blast_turn >= 0:
+                turns_left = state.placed_bomb_blast_turn - state.turn
+                if turns_left <= 0 and in_blast:
+                    return -WIN_SCORE * 0.9
+                if in_blast and 1 <= turns_left <= 3:
+                    opp_h = hypotheses[0][0] if hypotheses else -1
+                    if turns_left == 1 and (NEIGHBOR_MASKS[target] & passable & ~bmask) == 0:
+                        score -= 2500.0
+                    elif not can_escape_own_bomb(target, state.obstacles, new_trails, opp_h, turns_left):
+                        score -= 2500.0
+            elif (state.turn - state.placed_bomb_placed_turn) >= 1 and in_blast:
                 score -= 2500.0
 
         return score

@@ -26,6 +26,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from agentwars.agents.isolation_agent import IsolationMasterAgent
+from agentwars.agents.isolation_opponents import (
+    OPPONENT_ALIASES,
+    OPPONENT_REGISTRY,
+    OPPONENT_SPECS,
+    make_isolation_opponent,
+)
 from agentwars.arena import run_arena
 from agentwars.core.base import BaseAgent, GameState
 from agentwars.core.baselines import GreedyHeuristicAgent, RandomAgent
@@ -35,24 +41,30 @@ from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.breakthrough import BreakthroughState
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.dots_and_boxes import DotsAndBoxesState
-from agentwars.games.isolation_arena import (
-    ALL_CELLS_MASK,
-    CENTER_CELL,
-    NEIGHBOR_MASKS,
-    IsolationFullState,
-    chebyshev_dist,
-)
-from agentwars.games.isolation_eval import voronoi_territory
+from agentwars.games.isolation_arena import CENTER_CELL, IsolationFullState
 from agentwars.games.live_game import LiveGameState
 from agentwars.games.mancala import MancalaState
 from agentwars.games.nim import NimState
 from agentwars.games.othello import OthelloState
 
 MEMORY_PATH = str(REPO_ROOT / "data" / "live_memory.json")
+ISO_MEMORY_PATH = str(REPO_ROOT / "data" / "isolation_live_memory.json")
 ISOLATION_BOOK_PATH = REPO_ROOT / "agentwars" / "data" / "isolation_book.json"
 SHARED_MEMORY = ExperienceMemory(MEMORY_PATH)
-if not Path(MEMORY_PATH).exists() and ISOLATION_BOOK_PATH.exists():
-    SHARED_MEMORY.load(str(ISOLATION_BOOK_PATH))
+ISO_MEMORY = ExperienceMemory(ISO_MEMORY_PATH)
+if not Path(ISO_MEMORY_PATH).exists() and ISOLATION_BOOK_PATH.exists():
+    ISO_MEMORY.load(str(ISOLATION_BOOK_PATH))
+    ISO_MEMORY.save(ISO_MEMORY_PATH)
+
+ALLOWED_OPPONENTS = {
+    "champion",
+    "elite8",
+    "sparring",
+    "mcts",
+    "greedy",
+    "random",
+    "hardcore_gauntlet",
+} | set(OPPONENT_REGISTRY.keys())
 
 ELO_RATINGS: dict[str, float] = {
     "ChampionAB": 1200.0,
@@ -212,43 +224,20 @@ def _snapshot_isolation_board(st: IsolationFullState) -> list[int]:
     return cells
 
 
-def _iso_opponent_move(opp_kind: str, obs: Any, legal: list[Any], rng: Any) -> Any:
-    if opp_kind == "random":
-        return rng.choice(legal)
-    passable = ALL_CELLS_MASK & ~(obs.obstacles | obs.visible_trails | (1 << obs.my_pos))
-    if opp_kind in ("elite8", "mcts"):
-        opp = obs.opp_pos if obs.opp_pos is not None else obs.opp_start_pos
-        best, best_sc = legal[0], -1e18
-        for act in legal:
-            if act[0] != "move":
+def _count_blocked_mistakes(mem: ExperienceMemory | None = None) -> int:
+    target = mem if mem is not None else ISO_MEMORY
+    count = 0
+    for key_str, actions in target._table.items():
+        is_iso5 = "iso5x5" in key_str
+        for s in actions.values():
+            if s.wins != 0 or s.draws != 0:
                 continue
-            mv, ov, ma, _ = voronoi_territory(1 << act[1], 1 << opp, passable | (1 << opp))
-            sc = 10.0 * (mv - ov) + 4.0 * ma + 3.0 * (NEIGHBOR_MASKS[act[1]] & passable).bit_count()
-            if sc > best_sc:
-                best_sc, best = sc, act
-        return best
-    if opp_kind == "sparring":
-        if obs.i_have_bomb and obs.opp_pos is not None and chebyshev_dist(obs.my_pos, obs.opp_pos) <= 2:
-            if ("bomb", 2) in legal:
-                return ("bomb", 2)
-        if obs.bomb_pickup_pos == CENTER_CELL:
-            moves = [a for a in legal if a[0] == "move"]
-            if moves:
-                return min(moves, key=lambda a: chebyshev_dist(a[1], CENTER_CELL))
-    moves = [a for a in legal if a[0] == "move"]
-    if not moves:
-        return legal[0]
-    rng.shuffle(moves)
-    return max(moves, key=lambda a: (NEIGHBOR_MASKS[a[1]] & passable).bit_count())
-
-
-def _count_blocked_mistakes() -> int:
-    return sum(
-        1
-        for actions in SHARED_MEMORY._table.values()
-        for s in actions.values()
-        if s.wins == 0 and s.draws == 0 and (s.losses >= 2 or s.penalty >= 15.0)
-    )
+            if is_iso5:
+                if s.losses >= 2 and s.penalty >= 30.0:
+                    count += 1
+            elif s.losses >= 2 or s.penalty >= 15.0:
+                count += 1
+    return count
 
 
 def _run_isolation_competition(
@@ -256,23 +245,27 @@ def _run_isolation_competition(
 ) -> dict[str, Any]:
     import random as _random
 
-    opp_labels = {
-        "champion": "SelfPlay-Master",
-        "elite8": "Voronoi-1Ply",
-        "sparring": "Bomb-Rusher",
-        "mcts": "Voronoi-1Ply",
-        "greedy": "Greedy-Mob",
-        "random": "Random-Bot",
-    }
-    opp_label = opp_labels.get(opp_kind, opp_kind)
-    champ = IsolationMasterAgent(name="IsolationMaster", max_depth=4, memory=SHARED_MEMORY)
-    opp_self = IsolationMasterAgent(name="SelfPlay-Master", max_depth=2) if opp_kind == "champion" else None
+    is_gauntlet = opp_kind == "hardcore_gauntlet"
+    resolved_key = OPPONENT_ALIASES.get(opp_kind, opp_kind)
+    opp_label = (
+        "Hardcore-16-Gauntlet"
+        if is_gauntlet
+        else OPPONENT_REGISTRY.get(resolved_key, (opp_kind, "", None))[0]
+    )
+    champ = IsolationMasterAgent(name="IsolationMaster", max_depth=4, memory=ISO_MEMORY)
+    bot_pool = {k: make_isolation_opponent(k) for k in OPPONENT_REGISTRY}
 
+    by_opp_stats: dict[str, dict[str, Any]] = {}
     round_logs = []
     last_frames: list[dict[str, Any]] = []
     last_winner = 0
     last_moves = 0
     last_final_board = [0] * 81
+    last_sample_opp = opp_label
+    total_w = total_d = total_l = 0
+    total_all_ms = 0.0
+    max_all_ms = 0.0
+    total_all_moves = 0
 
     for r in range(1, rounds + 1):
         wins = draws = losses = 0
@@ -281,15 +274,23 @@ def _run_isolation_competition(
         move_cnt = 0
 
         for g in range(games_per_round):
-            seed = 7000 + r * 100 + g
+            if is_gauntlet:
+                cur_key, cur_label, cur_style, _ = OPPONENT_SPECS[(g + (r - 1)) % len(OPPONENT_SPECS)]
+            else:
+                cur_key = resolved_key if resolved_key in bot_pool else "voronoi_1ply"
+                cur_label, cur_style, _ = OPPONENT_REGISTRY.get(cur_key, (opp_label, "Custom", None))
+            opp_bot = bot_pool[cur_key]
+
+            seed = 8000 + r * 100 + g
             rng = _random.Random(seed)
             st = IsolationFullState.new_random(seed=seed)
             champ.reset()
-            if opp_self is not None:
-                opp_self.reset()
+            opp_bot.reset()
             mp = 1 if g % 2 == 0 else -1
-            frames = [{"board": _snapshot_isolation_board(st), "player": mp, "move": None, "ms": 0.0}]
+            frames = [{"board": _snapshot_isolation_board(st), "player": mp, "move": "Start", "ms": 0.0}]
             turns = 0
+            game_ms = 0.0
+            game_moves = 0
 
             while st.winner is None and turns < 160:
                 obs_m = st.to_observation(mp)
@@ -298,39 +299,82 @@ def _run_isolation_competition(
                 act_m = champ.choose_action_from_obs(obs_m, valid_actions=legal_m, time_limit=time_limit)
                 ms = (time.perf_counter() - t0) * 1000.0
                 total_ms += ms
+                game_ms += ms
                 max_ms = max(max_ms, ms)
                 move_cnt += 1
+                game_moves += 1
 
                 obs_o = st.to_observation(-mp)
                 legal_o = st.legal_actions(-mp)
-                if opp_self is not None:
-                    act_o = opp_self.choose_action_from_obs(obs_o, valid_actions=legal_o, time_limit=time_limit)
-                else:
-                    act_o = _iso_opponent_move(opp_kind, obs_o, legal_o, rng)
+                act_o = opp_bot.choose_action(obs_o, legal_o, rng, time_limit=min(0.18, time_limit))
 
                 if mp == 1:
                     st.step(act_m, act_o)
                 else:
                     st.step(act_o, act_m)
                 turns += 1
-                frames.append({"board": _snapshot_isolation_board(st), "player": mp, "move": str(act_m), "ms": round(ms, 2)})
+                frames.append(
+                    {
+                        "board": _snapshot_isolation_board(st),
+                        "player": mp,
+                        "move": str(act_m),
+                        "ms": round(ms, 2),
+                    }
+                )
 
             champ.on_game_end([], st.winner, mp)
+            b_rec = by_opp_stats.setdefault(
+                cur_key,
+                {
+                    "key": cur_key,
+                    "name": cur_label,
+                    "style": cur_style,
+                    "wins": 0,
+                    "draws": 0,
+                    "losses": 0,
+                    "ms_sum": 0.0,
+                    "moves": 0,
+                    "max_ms": 0.0,
+                },
+            )
+            b_rec["ms_sum"] += game_ms
+            b_rec["moves"] += game_moves
+            b_rec["max_ms"] = max(b_rec["max_ms"], max_ms)
+
             if st.winner == mp:
                 wins += 1
+                b_rec["wins"] += 1
             elif st.winner == -mp:
                 losses += 1
+                b_rec["losses"] += 1
             else:
                 draws += 1
-            last_frames = frames
-            last_winner = 1 if st.winner == mp else (-1 if st.winner == -mp else 0)
-            last_moves = turns
-            last_final_board = _snapshot_isolation_board(st)
+                b_rec["draws"] += 1
 
-        SHARED_MEMORY.prune_memory(50_000)
-        SHARED_MEMORY.save(MEMORY_PATH)
-        mistake_count = _count_blocked_mistakes()
+            ra = ELO_RATINGS.get("IsolationMaster", 1200.0)
+            rb = ELO_RATINGS.get(cur_label, 1200.0)
+            score_a = 1.0 if st.winner == mp else (0.0 if st.winner == -mp else 0.5)
+            ra, rb = _update_elo(ra, rb, score_a)
+            ELO_RATINGS["IsolationMaster"] = round(ra, 1)
+            ELO_RATINGS[cur_label] = round(rb, 1)
+
+            if not last_frames or st.winner == -mp or g == games_per_round - 1:
+                last_frames = frames
+                last_winner = 1 if st.winner == mp else (-1 if st.winner == -mp else 0)
+                last_moves = turns
+                last_final_board = _snapshot_isolation_board(st)
+                last_sample_opp = cur_label
+
+        ISO_MEMORY.prune_memory(20_000)
+        ISO_MEMORY.save(ISO_MEMORY_PATH)
+        mistake_count = _count_blocked_mistakes(ISO_MEMORY)
         avg_ms = total_ms / max(1, move_cnt)
+        total_w += wins
+        total_d += draws
+        total_l += losses
+        total_all_ms += total_ms
+        max_all_ms = max(max_all_ms, max_ms)
+        total_all_moves += move_cnt
         round_logs.append(
             {
                 "round": r,
@@ -340,20 +384,10 @@ def _run_isolation_competition(
                 "win_rate": round(wins / max(1, games_per_round) * 100.0, 1),
                 "avg_ms": round(avg_ms, 2),
                 "max_ms": round(max_ms, 2),
-                "learned_states": len(SHARED_MEMORY),
+                "learned_states": len(ISO_MEMORY),
                 "blocked_mistakes": mistake_count,
             }
         )
-        ra = ELO_RATINGS.get("IsolationMaster", 1200.0)
-        rb = ELO_RATINGS.get(opp_label, 1200.0)
-        for _ in range(wins):
-            ra, rb = _update_elo(ra, rb, 1.0)
-        for _ in range(draws):
-            ra, rb = _update_elo(ra, rb, 0.5)
-        for _ in range(losses):
-            ra, rb = _update_elo(ra, rb, 0.0)
-        ELO_RATINGS["IsolationMaster"] = round(ra, 1)
-        ELO_RATINGS[opp_label] = round(rb, 1)
         MATCH_HISTORY.append(
             {
                 "game": "isolation9",
@@ -366,20 +400,49 @@ def _run_isolation_competition(
                 "avg_ms": round(avg_ms, 2),
                 "max_ms": round(max_ms, 2),
                 "champion_elo": ELO_RATINGS["IsolationMaster"],
-                "opponent_elo": ELO_RATINGS[opp_label],
             }
         )
 
+    by_opponent = []
+    for rec in by_opp_stats.values():
+        g_tot = rec["wins"] + rec["draws"] + rec["losses"]
+        by_opponent.append(
+            {
+                "key": rec["key"],
+                "name": rec["name"],
+                "style": rec["style"],
+                "wins": rec["wins"],
+                "draws": rec["draws"],
+                "losses": rec["losses"],
+                "win_rate": round(rec["wins"] / max(1, g_tot) * 100.0, 1),
+                "avg_ms": round(rec["ms_sum"] / max(1, rec["moves"]), 2),
+                "elo": ELO_RATINGS.get(rec["name"], 1200.0),
+            }
+        )
+    by_opponent.sort(key=lambda x: (x["win_rate"], -x["losses"], x["name"]))
+
+    tot_games = max(1, total_w + total_d + total_l)
     return {
         "game": "isolation9",
         "game_label": GAME_SPECS["isolation9"]["label"],
         "opponent": opp_label,
         "rounds": round_logs,
+        "by_opponent": by_opponent,
+        "summary": {
+            "wins": total_w,
+            "draws": total_d,
+            "losses": total_l,
+            "win_rate": round(total_w / tot_games * 100.0, 1),
+            "avg_ms": round(total_all_ms / max(1, total_all_moves), 2),
+            "max_ms": round(max_all_ms, 2),
+            "elo": ELO_RATINGS.get("IsolationMaster", 1200.0),
+        },
         "sample": {
             "rows": 9,
             "cols": 9,
             "winner": last_winner,
             "moves": last_moves,
+            "opponent": last_sample_opp,
             "final_board": last_final_board,
             "frames": last_frames,
         },
@@ -460,7 +523,24 @@ def run_competition(game_key: str, opp_kind: str, rounds: int, games_per_round: 
     }
 
 
-HTML_PAGE = """<!doctype html>
+_OPPONENT_OPTIONS_HTML = "\n        ".join(
+    ['<option value="hardcore_gauntlet" selected>Hardcore Gauntlet — All 16 Opponents</option>']
+    + [
+        f'<option value="{k}">{label} — {style}</option>'
+        for k, label, style, _ in OPPONENT_SPECS
+    ]
+    + [
+        '<option value="elite8">Preset: EliteAB-8 / Voronoi-2Ply</option>',
+        '<option value="sparring">Preset: SparringAB-6 / Bomb-Trapper</option>',
+        '<option value="mcts">Preset: MCTS-Bot / MC-Rollout-Pro</option>',
+        '<option value="greedy">Preset: Greedy-Bot / Greedy-Mob2</option>',
+        '<option value="random">Preset: Random-Bot / Edge-Python</option>',
+        '<option value="champion">Preset: SelfPlay / Hardcore-AB3</option>',
+    ]
+)
+
+HTML_PAGE = (
+    """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -469,37 +549,46 @@ HTML_PAGE = """<!doctype html>
   <style>
     :root { --bg:#0b1020; --card:#131b31; --border:#253252; --text:#eef2ff; --muted:#94a3b8; --accent:#38bdf8; --green:#22c55e; --red:#ef4444; --amber:#f59e0b; }
     * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
-    body { margin:0; background:var(--bg); color:var(--text); padding:24px; }
-    .wrap { max-width:1100px; margin:0 auto; display:grid; gap:18px; }
+    body { margin:0; background:var(--bg); color:var(--text); padding:20px; }
+    .wrap { max-width:1240px; margin:0 auto; display:grid; gap:16px; }
     .header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
     h1 { margin:0; font-size:22px; }
+    .badges { display:flex; gap:8px; flex-wrap:wrap; }
     .badge { background:#1e293b; border:1px solid var(--border); padding:6px 12px; border-radius:999px; font-size:13px; color:var(--accent); }
-    .controls { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; display:flex; flex-wrap:wrap; gap:12px; align-items:end; }
-    label { display:flex; flex-direction:column; gap:6px; font-size:12px; color:var(--muted); }
-    select, input, button { background:#0f172a; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font-size:14px; }
+    .badge.hard { color:#fca5a5; border-color:#7f1d1d; background:#2a0f18; font-weight:700; }
+    .controls { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; display:flex; flex-wrap:wrap; gap:10px; align-items:end; }
+    label { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--muted); }
+    select, input, button { background:#0f172a; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 10px; font-size:13px; }
     button { background:var(--accent); color:#04121f; font-weight:700; cursor:pointer; border:none; }
-    button:disabled { opacity:.6; cursor:wait; }
-    .grid { display:grid; grid-template-columns: 1.15fr 0.85fr; gap:18px; }
-    @media (max-width: 820px) { .grid { grid-template-columns:1fr; } }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
-    table { width:100%; border-collapse:collapse; font-size:13px; margin-top:8px; }
-    th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--border); }
+    button.hardbtn { background:#ef4444; color:#fff; }
+    button.sec { background:#1e293b; color:var(--text); border:1px solid var(--border); }
+    button:disabled { opacity:.55; cursor:wait; }
+    .grid { display:grid; grid-template-columns: 1.25fr 0.75fr; gap:16px; }
+    @media (max-width: 920px) { .grid { grid-template-columns:1fr; } }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; }
+    table { width:100%; border-collapse:collapse; font-size:12.5px; margin-top:8px; }
+    th, td { text-align:left; padding:7px 6px; border-bottom:1px solid var(--border); }
     th { color:var(--muted); font-weight:600; }
-    .board { display:grid; gap:6px; margin-top:12px; justify-content:center; }
-    .cell { width:44px; height:44px; border-radius:8px; background:#0f172a; border:1px solid var(--border); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:18px; }
+    .board { display:grid; gap:5px; margin-top:10px; justify-content:center; }
+    .cell { width:40px; height:40px; border-radius:8px; background:#0f172a; border:1px solid var(--border); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:16px; }
     .p1 { color:var(--accent); background:#0c2742; border-color:var(--accent); }
     .p2 { color:var(--amber); background:#33220c; border-color:var(--amber); }
     .obs { background:#334155; color:#94a3b8; border-color:#475569; }
     .trail { background:#1e293b; color:#475569; font-size:12px; }
     .bomb { background:#450a0a; color:#f87171; border-color:#ef4444; }
-    .status { font-size:13px; color:var(--muted); margin-top:8px; }
+    .status { font-size:13px; color:var(--muted); margin-top:6px; }
+    .replay { display:flex; align-items:center; gap:8px; margin-top:10px; }
+    .summary { font-size:13px; color:#bae6fd; margin-top:6px; font-weight:600; }
   </style>
 </head>
 <body>
 <div class="wrap">
   <div class="header">
-    <h1>AgentWars 2026 — Browser Competition Arena</h1>
-    <span class="badge" id="memBadge">Memory: loading...</span>
+    <h1>AgentWars 2026 — Live Browser Competition Arena</h1>
+    <div class="badges">
+      <span class="badge hard">HARDCORE MODE · 16 OPPONENTS</span>
+      <span class="badge" id="memBadge">Isolation Memory: loading...</span>
+    </div>
   </div>
 
   <div class="controls">
@@ -520,49 +609,61 @@ HTML_PAGE = """<!doctype html>
     </label>
     <label>Opponent Bot
       <select id="opponent">
-        <option value="elite8">Voronoi-1Ply / EliteAB-8</option>
-        <option value="sparring">Bomb-Rusher / SparringAB-6</option>
-        <option value="mcts">Voronoi-1Ply / MCTS-Bot</option>
-        <option value="greedy">Greedy-Mob / Greedy-Bot</option>
-        <option value="random">Random-Bot</option>
-        <option value="champion">SelfPlay-Master</option>
+        __OPPONENT_OPTIONS__
       </select>
     </label>
     <label>Rounds
-      <input id="rounds" type="number" min="1" max="10" value="3" style="width:72px" />
+      <input id="rounds" type="number" min="1" max="10" value="3" style="width:66px" />
     </label>
     <label>Games/Round
-      <input id="games" type="number" min="2" max="20" value="4" style="width:88px" />
+      <input id="games" type="number" min="2" max="32" value="16" style="width:80px" />
     </label>
     <label>Budget (s)
-      <input id="budget" type="number" step="0.05" min="0.05" max="3.5" value="0.12" style="width:82px" />
+      <input id="budget" type="number" step="0.05" min="0.05" max="3.5" value="0.20" style="width:74px" />
     </label>
     <label>Remote access token (remote mode only)
       <input id="arenaToken" type="password" autocomplete="off" placeholder="Optional on localhost" />
     </label>
     <button id="runBtn" onclick="runCompetition()">Run Competition</button>
+    <button id="hardBtn" class="hardbtn" onclick="runHardcoreGauntlet()">Run 16-Bot Gauntlet</button>
   </div>
 
   <div class="grid">
     <div class="card">
-      <h3 style="margin:0 0 6px">Round-by-Round Performance & Mistake Learning</h3>
-      <div class="status" id="runStatus">Choose a game and click Run Competition.</div>
+      <h3 style="margin:0 0 4px">Round-by-Round Performance &amp; Mistake Learning</h3>
+      <div class="status" id="runStatus">Select an opponent or click Run 16-Bot Gauntlet.</div>
+      <div class="summary" id="summaryLine"></div>
       <table>
         <thead>
           <tr><th>Round</th><th>W-D-L</th><th>Win%</th><th>Avg ms</th><th>Max ms</th><th>States</th><th>Blocked Mistakes</th></tr>
         </thead>
         <tbody id="resultsBody"></tbody>
       </table>
+      <h4 style="margin:14px 0 4px">Per-Opponent Breakdown (Hardcore Roster)</h4>
+      <table>
+        <thead>
+          <tr><th>Opponent</th><th>Style</th><th>W-D-L</th><th>Win%</th><th>Avg ms</th><th>Elo</th></tr>
+        </thead>
+        <tbody id="oppBody"></tbody>
+      </table>
     </div>
     <div class="card">
-      <h3 style="margin:0 0 6px">Sample Match Final Board</h3>
+      <h3 style="margin:0 0 4px">Sample Match Board &amp; Replay</h3>
       <div class="status" id="boardInfo">No match run yet.</div>
       <div class="board" id="board"></div>
+      <div class="replay" id="replayBar" style="display:none">
+        <button class="sec" type="button" id="playBtn" onclick="togglePlay()">Play</button>
+        <input id="frameSlider" type="range" min="0" max="0" value="0" style="flex:1" oninput="showFrame(Number(this.value))" />
+        <span class="status" id="frameLabel" style="margin:0">0/0</span>
+      </div>
     </div>
   </div>
 </div>
 
 <script>
+let currentSample = null;
+let playTimer = null;
+
 async function refreshStatus() {
   const token = document.getElementById('arenaToken').value.trim();
   const headers = token ? {'Authorization': `Bearer ${token}`} : {};
@@ -573,16 +674,16 @@ async function refreshStatus() {
   }
   const d = await r.json();
   document.getElementById('memBadge').textContent =
-    `Memory: ${d.learned_states} states | ${d.blocked_mistakes} mistakes blocked`;
+    `Isolation Memory: ${d.iso_states} states | ${d.iso_mistakes} mistakes blocked | Elo ${d.iso_elo}`;
 }
 
-function renderBoard(sample) {
+function drawCells(boardCells, cols) {
   const el = document.getElementById('board');
-  const cellSize = sample.cols >= 9 ? 36 : 44;
-  el.style.gridTemplateColumns = `repeat(${sample.cols}, ${cellSize}px)`;
+  const cellSize = cols >= 9 ? 36 : 44;
+  el.style.gridTemplateColumns = `repeat(${cols}, ${cellSize}px)`;
   el.innerHTML = '';
-  const isIso = sample.cols === 9 && sample.final_board.some(v => v >= 2);
-  for (const v of sample.final_board) {
+  const isIso = cols === 9;
+  for (const v of boardCells) {
     const c = document.createElement('div');
     let cls = 'cell';
     let txt = '';
@@ -597,14 +698,75 @@ function renderBoard(sample) {
     c.textContent = txt;
     el.appendChild(c);
   }
+}
+
+function showFrame(idx) {
+  if (!currentSample || !currentSample.frames || !currentSample.frames.length) return;
+  const clamped = Math.max(0, Math.min(idx, currentSample.frames.length - 1));
+  const fr = currentSample.frames[clamped];
+  drawCells(fr.board, currentSample.cols);
+  document.getElementById('frameSlider').value = clamped;
+  document.getElementById('frameLabel').textContent = `${clamped}/${currentSample.frames.length - 1} (${fr.move || 'Start'})`;
+}
+
+function togglePlay() {
+  if (!currentSample || !currentSample.frames) return;
+  const btn = document.getElementById('playBtn');
+  if (playTimer) {
+    clearInterval(playTimer);
+    playTimer = null;
+    btn.textContent = 'Play';
+    return;
+  }
+  const slider = document.getElementById('frameSlider');
+  let cur = Number(slider.value);
+  if (cur >= currentSample.frames.length - 1) cur = 0;
+  btn.textContent = 'Pause';
+  playTimer = setInterval(() => {
+    cur += 1;
+    showFrame(cur);
+    if (cur >= currentSample.frames.length - 1) {
+      clearInterval(playTimer);
+      playTimer = null;
+      btn.textContent = 'Play';
+    }
+  }, 280);
+}
+
+function renderBoard(sample) {
+  if (playTimer) { clearInterval(playTimer); playTimer = null; document.getElementById('playBtn').textContent = 'Play'; }
+  currentSample = sample;
+  const frames = sample.frames || [];
+  if (frames.length > 0) {
+    const slider = document.getElementById('frameSlider');
+    slider.max = frames.length - 1;
+    slider.value = frames.length - 1;
+    document.getElementById('replayBar').style.display = 'flex';
+    showFrame(frames.length - 1);
+  } else {
+    document.getElementById('replayBar').style.display = 'none';
+    drawCells(sample.final_board, sample.cols);
+  }
   const w = sample.winner === 1 ? 'Our Agent Won' : sample.winner === -1 ? 'Opponent Won' : 'Draw';
-  document.getElementById('boardInfo').textContent = `${w} in ${sample.moves} moves`;
+  const oppTag = sample.opponent ? ` vs ${sample.opponent}` : '';
+  document.getElementById('boardInfo').textContent = `${w}${oppTag} in ${sample.moves} moves`;
+}
+
+async function runHardcoreGauntlet() {
+  document.getElementById('game').value = 'isolation9';
+  document.getElementById('opponent').value = 'hardcore_gauntlet';
+  if (Number(document.getElementById('games').value) < 16) {
+    document.getElementById('games').value = 16;
+  }
+  await runCompetition();
 }
 
 async function runCompetition() {
   const btn = document.getElementById('runBtn');
+  const hbtn = document.getElementById('hardBtn');
   btn.disabled = true;
-  document.getElementById('runStatus').textContent = 'Running multi-round competition...';
+  hbtn.disabled = true;
+  document.getElementById('runStatus').textContent = 'Running multi-round hardcore competition...';
   try {
     const payload = {
       game: document.getElementById('game').value,
@@ -641,12 +803,34 @@ async function runCompetition() {
       }
       tbody.appendChild(tr);
     }
+    const oppBody = document.getElementById('oppBody');
+    oppBody.innerHTML = '';
+    for (const opp of (data.by_opponent || [])) {
+      const tr = document.createElement('tr');
+      for (const value of [
+        opp.name, opp.style, `${opp.wins}-${opp.draws}-${opp.losses}`,
+        `${opp.win_rate}%`, opp.avg_ms, opp.elo
+      ]) {
+        const td = document.createElement('td');
+        td.textContent = String(value);
+        tr.appendChild(td);
+      }
+      oppBody.appendChild(tr);
+    }
+    if (data.summary) {
+      const s = data.summary;
+      document.getElementById('summaryLine').textContent =
+        `Total: ${s.wins}W-${s.draws}D-${s.losses}L (${s.win_rate}%) | Avg ${s.avg_ms}ms (Max ${s.max_ms}ms) | Agent Elo ${s.elo}`;
+    } else {
+      document.getElementById('summaryLine').textContent = '';
+    }
     document.getElementById('runStatus').textContent =
       `Completed ${data.game_label} vs ${data.opponent} (${data.rounds.length} rounds).`;
     renderBoard(data.sample);
     await refreshStatus();
   } finally {
     btn.disabled = false;
+    hbtn.disabled = false;
   }
 }
 
@@ -654,7 +838,8 @@ refreshStatus();
 </script>
 </body>
 </html>
-"""
+""".replace("__OPPONENT_OPTIONS__", _OPPONENT_OPTIONS_HTML)
+)
 
 
 class ArenaHandler(BaseHTTPRequestHandler):
@@ -687,11 +872,15 @@ class ArenaHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
         elif self.path == "/api/status":
-            mistake_count = _count_blocked_mistakes()
+            iso_mistakes = _count_blocked_mistakes(ISO_MEMORY)
+            legacy_mistakes = _count_blocked_mistakes(SHARED_MEMORY)
             self._send_json(
                 {
                     "learned_states": len(SHARED_MEMORY),
-                    "blocked_mistakes": mistake_count,
+                    "blocked_mistakes": legacy_mistakes,
+                    "iso_states": len(ISO_MEMORY),
+                    "iso_mistakes": iso_mistakes,
+                    "iso_elo": ELO_RATINGS.get("IsolationMaster", 1200.0),
                 }
             )
         elif self.path == "/api/elo":
@@ -766,12 +955,12 @@ class ArenaHandler(BaseHTTPRequestHandler):
             time_limit = body.get("time_limit", 0.12)
             if game not in GAME_SPECS:
                 raise ValueError("unknown game")
-            if opponent not in {"champion", "elite8", "sparring", "mcts", "greedy", "random"}:
+            if opponent not in ALLOWED_OPPONENTS:
                 raise ValueError("unknown opponent")
             if type(rounds) is not int or not 1 <= rounds <= 10:
                 raise ValueError("rounds must be an integer from 1 to 10")
-            if type(games) is not int or not 2 <= games <= 20:
-                raise ValueError("games must be an integer from 2 to 20")
+            if type(games) is not int or not 2 <= games <= 32:
+                raise ValueError("games must be an integer from 2 to 32")
             if isinstance(time_limit, bool) or not isinstance(time_limit, (int, float)):
                 raise ValueError("time_limit must be numeric")
             time_limit = float(time_limit)

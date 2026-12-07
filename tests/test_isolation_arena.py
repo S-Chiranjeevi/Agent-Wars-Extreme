@@ -561,3 +561,48 @@ def test_loss_replay_trace_dump_and_roundtrip(tmp_path: Path) -> None:
     res = replay_loss_file(out_path, time_limit=0.15)
     assert res["seed"] == 303
     assert res["critical_turning_point_turn"] == 1
+
+
+def test_own_bomb_detonation_turn_avoidance_under_fog() -> None:
+    """Agent must avoid its own bomb blast on detonation turn even under fog-of-war."""
+    from agentwars.games.isolation_arena import IsolationArenaState
+
+    agent = IsolationMasterAgent()
+    bomb_cell = rc_cell(5, 3)  # cell 48; 3x3 blast covers (4..6, 2..4)
+    my_pos = rc_cell(6, 2)
+    unsafe_inside = ("move", rc_cell(5, 2))
+    safe_outside = ("move", rc_cell(6, 1))
+    st = IsolationArenaState(
+        turn=19,
+        pos_a=rc_cell(0, 8),
+        pos_b=my_pos,
+        trails=(1 << bomb_cell) | (1 << rc_cell(7, 2)) | (1 << rc_cell(7, 3)),
+        placed_bomb_cell=bomb_cell,
+        placed_bomb_owner=-1,
+        placed_bomb_placed_turn=17,
+        placed_bomb_blast_turn=19,
+        player=-1,
+        my_player=-1,
+    )
+    chosen = agent.choose_action(st, valid_actions=[unsafe_inside, safe_outside], time_limit=0.2)
+    assert chosen == safe_outside
+
+
+def test_hardcore_16_opponents_roster_legal_and_distinct() -> None:
+    """All 16 hardcore opponents load cleanly, reset cleanly, and return legal actions."""
+    from agentwars.agents.isolation_opponents import OPPONENT_SPECS, make_isolation_opponent
+
+    assert len(OPPONENT_SPECS) >= 15
+    st = IsolationFullState.new_random(seed=99)
+    obs = st.to_observation(-1)
+    legal = st.legal_actions(-1)
+    rng = random.Random(99)
+    keys = set()
+    for key, label, style, _ in OPPONENT_SPECS:
+        assert key not in keys
+        keys.add(key)
+        assert label and style
+        bot = make_isolation_opponent(key)
+        bot.reset()
+        act = bot.choose_action(obs, legal, rng, time_limit=0.1)
+        assert act in legal

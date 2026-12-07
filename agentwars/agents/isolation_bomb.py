@@ -301,22 +301,38 @@ def evaluate_bomb_placement(
             elif countdown == 4:
                 score += 10.0
 
-    # 3. 2-turn squeeze traps & close-quarters pressure
+    # 3. 2-turn squeeze traps & partition cuts (avoid burning bomb on wide-open board)
     opp_dist = chebyshev_dist(my_pos, opp_pos)
     if opp_dist <= 2:
-        # Check if placing the bomb at my_pos cuts off opponent into a smaller chamber
-        if opp_area_with_bomb < opp_area_before and area_after > opp_area_with_bomb + 4:
+        opp_mob = (NEIGHBOR_MASKS[opp_pos] & passable_with_bomb).bit_count()
+        safe_first_exits = 0
+        m_ex = NEIGHBOR_MASKS[my_pos] & passable_now & ~(1 << opp_pos)
+        while m_ex:
+            lsb = m_ex & -m_ex
+            m_ex ^= lsb
+            cand_c = lsb.bit_length() - 1
+            if _has_exact_escape_path(
+                pos=cand_c,
+                step=1,
+                countdown=countdown,
+                visited=(1 << my_pos) | lsb,
+                base_passable=passable_now,
+                blast=blast,
+                obstacles=state.obstacles,
+                trails=state.trails,
+                opp_pos=opp_pos,
+            ):
+                safe_first_exits += 1
+        if opp_area_with_bomb < opp_area_before and area_after > opp_area_with_bomb + 4 and safe_first_exits >= 2:
             score += 140.0 + (opp_area_before - opp_area_with_bomb) * 6.0
             if countdown == 2:
                 score += 25.0
-        elif opp_dist <= 1:
-            score += 55.0
+        elif opp_dist <= 1 and (opp_mob <= 3 or opp_area_with_bomb <= 18) and safe_first_exits >= 2:
+            score += 65.0
             if countdown == 2:
-                score += 25.0
-        else:
-            opp_mob = (NEIGHBOR_MASKS[opp_pos] & passable_with_bomb).bit_count()
-            if opp_mob <= 3:
-                score += 35.0
+                score += 20.0
+        elif opp_mob <= 2 and safe_first_exits >= 2:
+            score += 45.0
 
     return score
 
