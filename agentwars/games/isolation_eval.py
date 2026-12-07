@@ -340,7 +340,44 @@ def survival_capacity(pos: int, passable_mask: int) -> tuple[int, int, int]:
         _SURV_CACHE[skey] = res
         return res
 
+    # If removing the current square splits a cyclic component, the player
+    # cannot leave one branch and return through the square later: it becomes
+    # a trail immediately. Score only the strongest branch reachable on the
+    # next move, with its own dead-end adjustment. The common non-articulation
+    # case exits after one flood fill because that branch equals `remaining`.
     effective = raw - max(0, leaves - 1)
+    if root_degree >= 2:
+        remaining = comp & ~start_bit
+        branch_candidates = nmasks[pos] & remaining
+        branches_seen = 0
+        branch_count = 0
+        best_branch_capacity = 0
+        while branch_candidates:
+            lsb = branch_candidates & -branch_candidates
+            branch_candidates ^= lsb
+            if branches_seen & lsb:
+                continue
+            branch = flood_fill_component(lsb, remaining)
+            if branch == remaining:
+                branch_count = 1
+                break
+            branches_seen |= branch
+            branch_count += 1
+            branch_raw = branch.bit_count()
+            branch_leaves = 0
+            cells = branch
+            while cells:
+                cell_bit = cells & -cells
+                cell = cell_bit.bit_length() - 1
+                if (nmasks[cell] & branch).bit_count() <= 1:
+                    branch_leaves += 1
+                cells ^= cell_bit
+            branch_capacity = branch_raw - max(0, branch_leaves - 1)
+            if branch_capacity > best_branch_capacity:
+                best_branch_capacity = branch_capacity
+        if branch_count > 1:
+            effective = 1 + best_branch_capacity
+
     res = (effective, comp, raw)
     if len(_SURV_CACHE) >= _VOR_CACHE_LIMIT:
         _SURV_CACHE.clear()
@@ -622,6 +659,12 @@ def evaluate_raw_state(
     if opp_deg1 == 1:
         score += _OPP_DEG1_BON
 
+    # 1-ply forced-exit collision / cutoff pin threat
+    if opp_deg1 == 1 and my_deg1 >= 2 and (nmasks[my_pos] & opp_deg1_mask):
+        score += 18.0
+    elif my_deg1 == 1 and opp_deg1 >= 2 and (nmasks[opp_pos] & my_deg1_mask):
+        score -= 18.0
+
     # Pocket entrapment penalty
     if my_area < 8 and opp_area > my_area + 4:
         score -= (10 - my_area) * _POCKET_W
@@ -656,11 +699,15 @@ def evaluate_raw_state(
                     return -WIN_SCORE * 0.9
                 if in_blast_opp and not in_blast_me:
                     return WIN_SCORE * 0.9
-            elif turns_left == 1 and in_blast_me:
-                if (my_deg1_mask & ~bmask) == 0:
-                    return -WIN_SCORE * 0.9
-                if my_deg1 <= 1:
-                    score -= 85.0
+            elif turns_left == 1:
+                if in_blast_me:
+                    if (my_deg1_mask & ~bmask) == 0:
+                        return -WIN_SCORE * 0.9
+                    if my_deg1 <= 1:
+                        score -= 85.0
+                if in_blast_opp and (opp_deg1_mask & ~bmask) == 0:
+                    if not in_blast_me or (my_deg1_mask & ~bmask) != 0:
+                        return WIN_SCORE * 0.9
         else:
             if turn - placed_bomb_placed_turn >= 1:
                 if in_blast_me:
