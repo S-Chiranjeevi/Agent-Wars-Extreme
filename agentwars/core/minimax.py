@@ -138,34 +138,20 @@ class AlphaBetaAgent(BaseAgent):
 
         # 3. Root forced-defense filter: eliminate moves that allow opponent
         #    an immediate 1-ply win on the very next turn (when safe moves exist).
-        non_losing: list[Any] = []
         threat_probe = getattr(state, "has_immediate_winning_move", None)
         if callable(threat_probe) and not threat_probe(-self._root_player):
             # No opponent line can become an immediate threat after our move,
             # so avoid a quadratic defense scan on large open boards.
             non_losing = candidate_actions
         else:
-            for act in candidate_actions:
-                if time.perf_counter() >= self._deadline:
-                    break
-                nxt = state.apply_action(act)
-                if nxt.is_terminal():
-                    non_losing.append(act)
-                    continue
-                opp = nxt.current_player()
-                if opp == self._root_player:
-                    non_losing.append(act)
-                    continue
-                opp_wins = False
-                for opp_act in nxt.order_actions(nxt.legal_actions()):
-                    if time.perf_counter() >= self._deadline:
-                        break
-                    after_opp = nxt.apply_action(opp_act)
-                    if after_opp.is_terminal() and after_opp.winner() == opp:
-                        opp_wins = True
-                        break
-                if not opp_wins:
-                    non_losing.append(act)
+            non_losing, scan_complete = self._root_safety_filter(
+                state, candidate_actions, self._root_player, self._deadline
+            )
+            if not scan_complete and not non_losing:
+                # Do not mistake an interrupted tactical scan for proof that
+                # any candidate is safe. The fallback stays legal, and the
+                # search below will preserve the best completed iteration.
+                non_losing = candidate_actions
 
         search_actions = non_losing if non_losing else candidate_actions
         if len(search_actions) == 1:
@@ -236,6 +222,51 @@ class AlphaBetaAgent(BaseAgent):
 
         self._record_search(start, completed_depth)
         return best_action
+
+    @staticmethod
+    def _root_safety_filter(
+        state: GameState,
+        actions: list[Any],
+        root_player: int,
+        deadline: float,
+    ) -> tuple[list[Any], bool]:
+        """Return verified immediate-loss defenses and whether the scan finished.
+
+        A timeout in the opponent-action loop must not make the current move
+        look safe: the unvisited opponent actions may contain a winning reply.
+        Previously verified safe moves remain usable when a later branch times
+        out.
+        """
+        non_losing: list[Any] = []
+        for act in actions:
+            if time.perf_counter() >= deadline:
+                return non_losing, False
+            nxt = state.apply_action(act)
+            if nxt.is_terminal():
+                non_losing.append(act)
+                continue
+            opp = nxt.current_player()
+            if opp == root_player:
+                non_losing.append(act)
+                continue
+
+            opp_wins = False
+            branch_complete = True
+            for opp_act in nxt.order_actions(nxt.legal_actions()):
+                if time.perf_counter() >= deadline:
+                    branch_complete = False
+                    break
+                after_opp = nxt.apply_action(opp_act)
+                if after_opp.is_terminal() and after_opp.winner() == opp:
+                    opp_wins = True
+                    break
+
+            if not branch_complete:
+                return non_losing, False
+            if not opp_wins:
+                non_losing.append(act)
+
+        return non_losing, True
 
     def _store_tt(
         self,

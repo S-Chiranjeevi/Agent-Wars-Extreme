@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from unittest.mock import patch
 
 from agentwars.arena import run_arena
 from agentwars.core.baselines import GreedyHeuristicAgent, RandomAgent
@@ -12,6 +13,36 @@ from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.grid_k import GridKState
 from agentwars.games.live_game import LiveGameState
+
+
+def test_interrupted_root_defense_scan_never_marks_move_safe():
+    # Opponent has a vertical win available in column 0, visited late in the
+    # center-first action order. Timing out before that reply used to certify
+    # an unsafe candidate as non-losing.
+    board = [0] * 42
+    heights = [0] * 7
+    for offset in range(3):
+        row = 5 - offset
+        board[row * 7] = -1
+        heights[0] += 1
+    state = ConnectKState(
+        6,
+        7,
+        4,
+        board=tuple(board),
+        heights=tuple(heights),
+        player=1,
+        moves_played=3,
+    )
+
+    # Candidate 3 does not block column 0. Let the root check and first five
+    # opponent replies run, then expire before the winning reply is inspected.
+    ticks = iter([0.0] * 6 + [2.0])
+    with patch("agentwars.core.minimax.time.perf_counter", side_effect=lambda: next(ticks)):
+        filtered, complete = AlphaBetaAgent._root_safety_filter(state, [3], 1, 1.0)
+
+    assert complete is False
+    assert 3 not in filtered
 
 
 def test_immediate_win_and_block_tictactoe():
