@@ -77,6 +77,8 @@ def test_web_arena_elo_endpoint(tmp_path, monkeypatch):
     # Exercise ArenaHandler.do_GET("/api/elo") directly without binding a TCP socket
     handler = object.__new__(ArenaHandler)
     handler.path = "/api/elo"
+    handler.headers = {"Host": "127.0.0.1"}
+    handler.server = SimpleNamespace(allow_remote=False, remote_token="")
     handler.request_version = "HTTP/1.1"
     handler.wfile = io.BytesIO()
     statuses: list[int] = []

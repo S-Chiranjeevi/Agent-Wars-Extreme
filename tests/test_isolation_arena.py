@@ -6,6 +6,8 @@ import random
 import time
 from pathlib import Path
 
+import pytest
+
 from agentwars.agents.isolation_agent import IsolationMasterAgent
 from agentwars.games.isolation_arena import (
     BLAST_MASKS,
@@ -151,6 +153,35 @@ def test_decode_and_parse_raw_state() -> None:
     assert parsed.pos_a == rc_cell(4, 3)
     assert parsed.pos_b == rc_cell(4, 5)
     assert parsed.bomb_pickup_active is True
+
+
+def test_raw_state_and_action_parsers_reject_malformed_scalars_safely() -> None:
+    with pytest.raises(ValueError, match="turn"):
+        parse_isolation_raw_state({"turn": "not-a-number"})
+    with pytest.raises(ValueError, match="player id"):
+        parse_isolation_raw_state({"my_player": False})
+    with pytest.raises(ValueError, match="position"):
+        parse_isolation_raw_state({"my_pos": {"row": "invalid", "col": 3}})
+    with pytest.raises(ValueError, match="non-negative"):
+        parse_isolation_raw_state({"my_pos": [4, 3], "obstacles": -1})
+
+    parsed = parse_isolation_raw_state(
+        {
+            "turn": 3,
+            "my_pos": [4, 3],
+            "pickup": "false",
+            "has_bomb": "false",
+            "placed": {"pos": [3, 3], "pt": 2, "cd": "invalid"},
+        }
+    )
+    assert parsed.bomb_pickup_active is False
+    assert parsed.bomb_owner == 0
+    assert parsed.placed_bomb_blast_turn == -1
+
+    with pytest.raises(ValueError, match="countdown"):
+        decode_isolation_action({"action": "bomb", "countdown": "invalid"}, rc_cell(4, 3))
+    with pytest.raises(ValueError):
+        decode_isolation_action(("move", True), rc_cell(4, 3))
 
 
 def test_isolation_master_beats_random_under_fog_of_war() -> None:

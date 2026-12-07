@@ -11,6 +11,7 @@ Implements all rules from the official AgentWars 2026 Isolation Arena specificat
 
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass, field
 from typing import Any, Hashable, Iterable, Optional
@@ -151,15 +152,58 @@ def make_bomb_action(countdown: int) -> Action:
     return ("bomb", countdown)
 
 
+def _coerce_int(value: Any, *, allow_string: bool = True) -> Optional[int]:
+    """Convert an integral scalar while rejecting booleans, NaN, and malformed strings."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value.is_integer() else None
+    if allow_string and isinstance(value, str):
+        text = value.strip()
+        digits = text[1:] if text.startswith(("+", "-")) else text
+        if digits and digits.isdigit() and len(digits) <= 12:
+            try:
+                return int(text)
+            except ValueError:
+                return None
+    return None
+
+
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    """Parse JSON-style booleans without treating the text 'false' as true."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in {"true", "1", "yes", "on"}:
+            return True
+        if value in {"false", "0", "no", "off", ""}:
+            return False
+    return default
+
+
 def decode_isolation_action(raw: Any, my_pos: int) -> Action:
     """Decode any SDK action format into canonical ('move', cell) or ('bomb', countdown)."""
+    if isinstance(my_pos, bool) or not isinstance(my_pos, int) or not 0 <= my_pos < N_CELLS:
+        raise ValueError("Invalid current Isolation position")
     if isinstance(raw, tuple) and len(raw) == 2:
         kind, val = raw
-        if kind == "move" and isinstance(val, int):
+        if kind == "move" and isinstance(val, int) and not isinstance(val, bool) and 0 <= val < N_CELLS:
             return ("move", val)
-        if kind == "bomb" and isinstance(val, int):
+        if kind == "bomb" and isinstance(val, int) and not isinstance(val, bool) and val in BOMB_COUNTDOWNS:
             return ("bomb", val)
-        if isinstance(kind, int) and isinstance(val, int) and 0 <= kind < ROWS and 0 <= val < COLS:
+        if (
+            isinstance(kind, int)
+            and not isinstance(kind, bool)
+            and isinstance(val, int)
+            and not isinstance(val, bool)
+            and 0 <= kind < ROWS
+            and 0 <= val < COLS
+        ):
             return ("move", kind * COLS + val)
 
     if isinstance(raw, int) and not isinstance(raw, bool):
@@ -169,13 +213,18 @@ def decode_isolation_action(raw: Any, my_pos: int) -> Action:
     if isinstance(raw, dict):
         act_type = str(raw.get("type", raw.get("action", ""))).lower()
         if "bomb" in act_type or "countdown" in raw:
-            cd = int(raw.get("countdown", raw.get("turns", 3)))
-            return ("bomb", cd)
+            cd = _coerce_int(raw.get("countdown", raw.get("turns", 3)))
+            if cd in BOMB_COUNTDOWNS:
+                return ("bomb", cd)
+            raise ValueError("Invalid Isolation bomb countdown")
         if "to" in raw and isinstance(raw["to"], (list, tuple)) and len(raw["to"]) == 2:
-            return ("move", int(raw["to"][0]) * COLS + int(raw["to"][1]))
+            r, c = _coerce_int(raw["to"][0]), _coerce_int(raw["to"][1])
+            if r is not None and c is not None and 0 <= r < ROWS and 0 <= c < COLS:
+                return ("move", r * COLS + c)
         r = raw.get("row", raw.get("r", raw.get("y")))
         c = raw.get("col", raw.get("c", raw.get("x")))
-        if isinstance(r, int) and isinstance(c, int) and 0 <= r < ROWS and 0 <= c < COLS:
+        r, c = _coerce_int(r), _coerce_int(c)
+        if r is not None and c is not None and 0 <= r < ROWS and 0 <= c < COLS:
             return ("move", r * COLS + c)
         d = raw.get("dir", raw.get("direction"))
         if isinstance(d, str):
@@ -192,18 +241,19 @@ def decode_isolation_action(raw: Any, my_pos: int) -> Action:
                 return ("move", nr * COLS + nc)
         if su.startswith("BOMB"):
             parts = su.replace(":", " ").replace("_", " ").split()
-            cd = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 3
-            return ("bomb", cd)
+            cd = _coerce_int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 3
+            if cd in BOMB_COUNTDOWNS:
+                return ("bomb", cd)
         for sep in (",", " "):
             if sep in s:
                 parts = [p.strip() for p in s.split(sep) if p.strip()]
                 if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                    r, c = int(parts[0]), int(parts[1])
-                    if 0 <= r < ROWS and 0 <= c < COLS:
+                    r, c = _coerce_int(parts[0]), _coerce_int(parts[1])
+                    if r is not None and c is not None and 0 <= r < ROWS and 0 <= c < COLS:
                         return ("move", r * COLS + c)
         if s.isdigit():
-            val = int(s)
-            if 0 <= val < N_CELLS:
+            val = _coerce_int(s)
+            if val is not None and 0 <= val < N_CELLS:
                 return ("move", val)
 
     raise ValueError(f"Cannot decode Isolation Arena action: {raw!r}")
@@ -751,30 +801,45 @@ def parse_isolation_raw_state(raw_state: Any) -> IsolationArenaState:
     def _to_cell(v: Any) -> Optional[int]:
         if v is None:
             return None
-        if isinstance(v, int):
+        if isinstance(v, int) and not isinstance(v, bool):
             return v if 0 <= v < N_CELLS else None
         if isinstance(v, (list, tuple)) and len(v) == 2:
-            return int(v[0]) * COLS + int(v[1])
+            r, c = _coerce_int(v[0]), _coerce_int(v[1])
+            if r is not None and c is not None and 0 <= r < ROWS and 0 <= c < COLS:
+                return r * COLS + c
+            return None
         if isinstance(v, dict):
             r = v.get("row", v.get("r", v.get("y")))
             c = v.get("col", v.get("c", v.get("x")))
             if r is not None and c is not None:
-                return int(r) * COLS + int(c)
+                r, c = _coerce_int(r), _coerce_int(c)
+                if r is not None and c is not None and 0 <= r < ROWS and 0 <= c < COLS:
+                    return r * COLS + c
         return None
 
     def _to_mask(items: Any) -> int:
-        if isinstance(items, int):
-            return items
+        if isinstance(items, bool):
+            raise ValueError("Isolation bitboard mask cannot be boolean")
+        if isinstance(items, int) and not isinstance(items, bool):
+            if items < 0:
+                raise ValueError("Isolation bitboard masks must be non-negative")
+            return items & ALL_CELLS_MASK
         mask = 0
-        if isinstance(items, Iterable):
-            for item in items:
+        if isinstance(items, Iterable) and not isinstance(items, (str, bytes, dict)):
+            for index, item in enumerate(items):
+                if index >= N_CELLS:
+                    break
                 c = _to_cell(item)
                 if c is not None:
                     mask |= 1 << c
         return mask
 
-    turn = int(raw_state.get("turn", raw_state.get("t", raw_state.get("round", 1))))
+    turn = _coerce_int(raw_state.get("turn", raw_state.get("t", raw_state.get("round", 1))))
+    if turn is None or turn < 1:
+        raise ValueError("Isolation turn must be a positive integer")
     my_player_raw = raw_state.get("my_player", raw_state.get("player", raw_state.get("you", 1)))
+    if isinstance(my_player_raw, bool):
+        raise ValueError("Isolation player id must be 1 or -1")
     my_player = 1 if my_player_raw in (1, "1", "A", "a", "P1", "p1") else -1
 
     my_pos = _to_cell(
@@ -805,6 +870,9 @@ def parse_isolation_raw_state(raw_state: Any) -> IsolationArenaState:
                     opp_pos = idx
 
     if my_pos is None:
+        pos_fields = ("my_pos", "pos", "self_pos", "position")
+        if any(key in raw_state and raw_state[key] is not None for key in pos_fields):
+            raise ValueError("Isolation state has an invalid player position")
         my_pos = rc_cell(4, 3) if my_player == 1 else rc_cell(4, 5)
     if opp_pos is None:
         opp_pos = opp_start if opp_start is not None else (rc_cell(4, 5) if my_player == 1 else rc_cell(4, 3))
@@ -815,13 +883,13 @@ def parse_isolation_raw_state(raw_state: Any) -> IsolationArenaState:
     placed_obj = raw_state.get("placed")
     bomb_info = raw_state.get("bomb", {})
     if isinstance(placed_obj, dict):
-        pickup_active = bool(raw_state.get("pickup", raw_state.get("bomb_pickup_active", False)))
+        pickup_active = _coerce_bool(raw_state.get("pickup", raw_state.get("bomb_pickup_active", False)))
         bomb_owner_raw = raw_state.get("bomb_owner", 0)
         pb_cell = _to_cell(placed_obj.get("pos", placed_obj.get("placed_at")))
         pb_turn = placed_obj.get("pt", placed_obj.get("placed_turn", -1))
         pb_cd = placed_obj.get("cd", placed_obj.get("countdown"))
     elif isinstance(bomb_info, dict) and bomb_info:
-        pickup_active = bool(
+        pickup_active = _coerce_bool(
             bomb_info.get("pickup_active", bomb_info.get("on_board", raw_state.get("pickup", False)))
         )
         bomb_owner_raw = bomb_info.get("owner", raw_state.get("bomb_owner", 0))
@@ -829,14 +897,16 @@ def parse_isolation_raw_state(raw_state: Any) -> IsolationArenaState:
         pb_turn = bomb_info.get("placed_turn", -1)
         pb_cd = bomb_info.get("countdown")
     else:
-        pickup_active = bool(raw_state.get("pickup", raw_state.get("bomb_pickup_active", False)))
+        pickup_active = _coerce_bool(raw_state.get("pickup", raw_state.get("bomb_pickup_active", False)))
         bomb_owner_raw = raw_state.get("bomb_owner", 0)
         pb_cell = _to_cell(raw_state.get("placed_bomb_cell"))
         pb_turn = raw_state.get("placed_bomb_placed_turn", -1)
         pb_cd = raw_state.get("my_bomb_countdown")
 
-    if raw_state.get("i_have_bomb") or raw_state.get("has_bomb") or raw_state.get("hasBomb"):
+    if any(_coerce_bool(raw_state.get(key)) for key in ("i_have_bomb", "has_bomb", "hasBomb")):
         bomb_owner = my_player
+    elif isinstance(bomb_owner_raw, bool):
+        bomb_owner = 0
     elif bomb_owner_raw in (1, "A", "P1"):
         bomb_owner = 1
     elif bomb_owner_raw in (-1, 2, "B", "P2"):
@@ -845,8 +915,14 @@ def parse_isolation_raw_state(raw_state: Any) -> IsolationArenaState:
         bomb_owner = 0
 
     pb_cell_int = pb_cell if pb_cell is not None else -1
-    pb_turn_int = int(pb_turn) if pb_turn is not None else -1
-    pb_blast_int = (pb_turn_int + int(pb_cd)) if (pb_cell_int >= 0 and pb_turn_int >= 0 and pb_cd is not None) else -1
+    pb_turn_value = _coerce_int(pb_turn)
+    pb_turn_int = pb_turn_value if pb_turn_value is not None and pb_turn_value >= 0 else -1
+    countdown = _coerce_int(pb_cd)
+    pb_blast_int = (
+        pb_turn_int + countdown
+        if pb_cell_int >= 0 and pb_turn_int >= 0 and countdown is not None and 0 <= countdown <= 5
+        else -1
+    )
 
     return IsolationArenaState(
         turn=turn,

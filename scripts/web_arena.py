@@ -8,9 +8,11 @@ ExperienceMemory learn from mistakes across rounds.
 from __future__ import annotations
 
 import argparse
+import hmac
 import ipaddress
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -62,6 +64,52 @@ ELO_RATINGS: dict[str, float] = {
 MATCH_HISTORY: list[dict[str, Any]] = []
 _COMPETITION_LOCK = threading.Lock()
 _MAX_REQUEST_BYTES = 16 * 1024
+
+
+def _parse_http_authority(authority: str) -> tuple[str, int] | None:
+    """Parse Host/Origin authorities while rejecting userinfo and path syntax."""
+    if not authority or any(char.isspace() for char in authority):
+        return None
+    try:
+        parsed = urlsplit("//" + authority)
+        if parsed.path or parsed.query or parsed.fragment or parsed.username is not None:
+            return None
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if not hostname:
+        return None
+    return hostname.lower().rstrip("."), port if port is not None else 80
+
+
+def _request_host_allowed(host_header: str, allow_remote: bool) -> bool:
+    """Restrict the default server to loopback, including correctly parsed IPv6."""
+    authority = _parse_http_authority(host_header)
+    if authority is None:
+        return False
+    if allow_remote:
+        return True
+    hostname = authority[0]
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _request_is_authorized(authorization: str, allow_remote: bool, expected_token: str) -> bool:
+    """Require constant-time Bearer authentication when remote mode is enabled."""
+    if not allow_remote:
+        return True
+    parts = authorization.split()
+    return (
+        len(parts) == 2
+        and parts[0].lower() == "bearer"
+        and bool(expected_token)
+        and hmac.compare_digest(parts[1], expected_token)
+    )
 
 
 def _update_elo(ra: float, rb: float, score_a: float, k: float = 32.0) -> tuple[float, float]:
@@ -489,6 +537,9 @@ HTML_PAGE = """<!doctype html>
     <label>Budget (s)
       <input id="budget" type="number" step="0.05" min="0.05" max="3.5" value="0.12" style="width:82px" />
     </label>
+    <label>Remote access token (remote mode only)
+      <input id="arenaToken" type="password" autocomplete="off" placeholder="Optional on localhost" />
+    </label>
     <button id="runBtn" onclick="runCompetition()">Run Competition</button>
   </div>
 
@@ -513,7 +564,13 @@ HTML_PAGE = """<!doctype html>
 
 <script>
 async function refreshStatus() {
-  const r = await fetch('/api/status');
+  const token = document.getElementById('arenaToken').value.trim();
+  const headers = token ? {'Authorization': `Bearer ${token}`} : {};
+  const r = await fetch('/api/status', {headers});
+  if (!r.ok) {
+    document.getElementById('memBadge').textContent = 'Enter the remote access token to view status.';
+    return;
+  }
   const d = await r.json();
   document.getElementById('memBadge').textContent =
     `Memory: ${d.learned_states} states | ${d.blocked_mistakes} mistakes blocked`;
@@ -556,12 +613,19 @@ async function runCompetition() {
       games: Number(document.getElementById('games').value),
       time_limit: Number(document.getElementById('budget').value),
     };
+    const token = document.getElementById('arenaToken').value.trim();
+    const headers = {'Content-Type': 'application/json'};
+    if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/compete', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers,
       body: JSON.stringify(payload),
     });
     const data = await res.json();
+    if (!res.ok) {
+      document.getElementById('runStatus').textContent = data.error || 'Competition request failed.';
+      return;
+    }
     const tbody = document.getElementById('resultsBody');
     tbody.innerHTML = '';
     for (const row of data.rounds) {
@@ -603,6 +667,18 @@ class ArenaHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self) -> None:
+        if not _request_host_allowed(
+            self.headers.get("Host", ""), getattr(self.server, "allow_remote", False)
+        ):
+            self._send_json({"error": "invalid host"}, status=403)
+            return
+        if self.path.startswith("/api/") and not _request_is_authorized(
+            self.headers.get("Authorization", ""),
+            getattr(self.server, "allow_remote", False),
+            getattr(self.server, "remote_token", ""),
+        ):
+            self._send_json({"error": "authentication required"}, status=401)
+            return
         if self.path == "/" or self.path.startswith("/?"):
             raw = HTML_PAGE.encode("utf-8")
             self.send_response(200)
@@ -643,14 +719,28 @@ class ArenaHandler(BaseHTTPRequestHandler):
         # Reject DNS-rebinding and cross-site browser requests. Requests from
         # command-line clients may omit Origin; browser requests may not spoof
         # a different origin than the Host they reached.
-        host = self.headers.get("Host", "").lower()
-        if not host or (not self.server.allow_remote and host.split(":", 1)[0] not in {"localhost", "127.0.0.1", "[::1]", "::1"}):
+        host = self.headers.get("Host", "")
+        host_authority = _parse_http_authority(host)
+        allow_remote = getattr(self.server, "allow_remote", False)
+        if host_authority is None or not _request_host_allowed(host, allow_remote):
             self._send_json({"error": "invalid host"}, status=403)
+            return
+        if not _request_is_authorized(
+            self.headers.get("Authorization", ""),
+            allow_remote,
+            getattr(self.server, "remote_token", ""),
+        ):
+            self._send_json({"error": "authentication required"}, status=401)
             return
         origin = self.headers.get("Origin")
         if origin:
-            parsed_origin = urlsplit(origin)
-            if parsed_origin.scheme != "http" or parsed_origin.netloc.lower() != host:
+            try:
+                parsed_origin = urlsplit(origin)
+            except ValueError:
+                self._send_json({"error": "invalid origin"}, status=403)
+                return
+            origin_authority = _parse_http_authority(parsed_origin.netloc)
+            if parsed_origin.scheme != "http" or origin_authority != host_authority:
                 self._send_json({"error": "cross-origin request rejected"}, status=403)
                 return
 
@@ -687,7 +777,7 @@ class ArenaHandler(BaseHTTPRequestHandler):
             time_limit = float(time_limit)
             if not math.isfinite(time_limit) or not 0.05 <= time_limit <= 3.5:
                 raise ValueError("time_limit must be between 0.05 and 3.5 seconds")
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError) as exc:
             self._send_json({"error": str(exc)}, status=400)
             return
 
@@ -715,7 +805,7 @@ def main() -> None:
     parser.add_argument(
         "--allow-remote",
         action="store_true",
-        help="Allow non-loopback binding (unsafe on untrusted networks; no authentication is configured)",
+        help="Allow non-loopback binding; requires AGENTWARS_ARENA_TOKEN (at least 32 characters)",
     )
     args = parser.parse_args()
     try:
@@ -724,6 +814,9 @@ def main() -> None:
         is_loopback = False
     if not is_loopback and not args.allow_remote:
         parser.error("non-loopback --host requires explicit --allow-remote")
+    remote_token = os.environ.get("AGENTWARS_ARENA_TOKEN", "")
+    if args.allow_remote and len(remote_token) < 32:
+        parser.error("--allow-remote requires AGENTWARS_ARENA_TOKEN with at least 32 characters")
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
 
@@ -732,6 +825,7 @@ def main() -> None:
 
     server = _StrictServer((args.host, args.port), ArenaHandler)
     server.allow_remote = args.allow_remote
+    server.remote_token = remote_token if args.allow_remote else ""
     print(f"AgentWars Browser Arena listening on http://{args.host}:{args.port}", flush=True)
     server.serve_forever()
 
