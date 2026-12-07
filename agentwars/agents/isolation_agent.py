@@ -1612,16 +1612,17 @@ class IsolationMasterAgent(BaseAgent):
             opp_pos, my_pos, obstacles, trails, bomb_owner, bomb_pickup, pb_cell, -my_player, opp_limit, full_matrix
         )
         self._order_actions(my_actions, depth, my_player)
+        self._order_actions(opp_actions, depth, -my_player)
         if tt_best is not None and tt_best in my_actions:
             my_actions.remove(tt_best)
             my_actions.insert(0, tt_best)
-        self._order_actions(opp_actions, depth, -my_player)
 
         alpha_orig = alpha
         beta_orig = beta
         best_val = -1e18
         best_move = my_actions[0]
         next_turn = turn + 1
+        is_depth1 = depth <= 1
 
         for my_act in my_actions:
             worst_opp = 1e18
@@ -1644,6 +1645,35 @@ class IsolationMasterAgent(BaseAgent):
                     and (BLAST_MASKS[n_pb_cell] & (1 << (n_pos_a if my_player == 1 else n_pos_b)))
                 ):
                     v = -250_000.0
+                elif is_depth1:
+                    self._nodes += 1
+                    if (self._nodes & 127) == 0:
+                        self._check_time()
+                    v = evaluate_raw_state(
+                        n_pos_a,
+                        n_pos_b,
+                        obstacles,
+                        n_trails,
+                        n_owner,
+                        n_pickup,
+                        n_pb_cell,
+                        n_pb_placed,
+                        n_pb_blast,
+                        next_turn,
+                        None,
+                        my_player,
+                        vor_scale=vor_scale,
+                    )
+                    if not n_owner and not n_pickup and n_pb_cell < 0 and n_pb_blast < 0:
+                        pass_all = (ALL_CELLS_MASK & ~(obstacles | n_trails)) | (1 << n_pos_a) | (1 << n_pos_b)
+                        c = _VOR_CACHE.get((n_pos_a, n_pos_b, pass_all) if n_pos_a < n_pos_b else (n_pos_b, n_pos_a, pass_all))
+                        if c is not None and not c[4] and c[2] <= 20 and c[3] <= 20:
+                            exact = self._exact_disconnected_score(
+                                n_pos_a, n_pos_b, obstacles, n_trails, n_owner, n_pickup,
+                                n_pb_cell, n_pb_owner, n_pb_placed, n_pb_blast, my_player,
+                            )
+                            if exact is not None:
+                                v = exact
                 else:
                     child_key = self._zobrist_child(
                         zkey, pos_a, pos_b, trails, bomb_owner, bomb_pickup,
@@ -1666,7 +1696,7 @@ class IsolationMasterAgent(BaseAgent):
                         my_player,
                         depth - 1,
                     )
-                    if depth > 1 and searched_opp and worst_opp < 1e17:
+                    if searched_opp and worst_opp < 1e17:
                         scout = self._alphabeta_raw(
                             *child_args, max(alpha, worst_opp - 1e-4), worst_opp, vor_scale, child_key
                         )
