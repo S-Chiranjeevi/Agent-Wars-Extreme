@@ -21,6 +21,7 @@ from agentwars.games.isolation_arena import (
 )
 from agentwars.sdk_adapter import CompetitionRunner
 from agentwars.agents.isolation_bomb import counter_bomb_safe_moves, evaluate_bomb_placement
+from agentwars.games.isolation_eval import survival_capacity
 
 
 def test_initial_symmetric_setup() -> None:
@@ -32,6 +33,19 @@ def test_initial_symmetric_setup() -> None:
     assert not (st.obstacles & (1 << CENTER_CELL))
     assert 3 <= st.bomb_spawn_turn <= 12
     assert st.winner is None
+
+
+def test_tree_chamber_capacity_follows_longest_single_branch() -> None:
+    # A five-cell corridor split at the center offers only three cells of
+    # survival from the middle; the two leaves cannot both be visited.
+    corridor = sum(1 << rc_cell(4, c) for c in range(2, 7))
+    middle_capacity, middle_component, middle_area = survival_capacity(rc_cell(4, 4), corridor)
+    end_capacity, _, _ = survival_capacity(rc_cell(4, 2), corridor)
+
+    assert middle_component == corridor
+    assert middle_area == 5
+    assert middle_capacity == 3
+    assert end_capacity == 5
 
 
 def test_bomb_trap_verifies_all_simple_paths_before_declaring_forced_kill() -> None:

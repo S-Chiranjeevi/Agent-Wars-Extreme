@@ -276,7 +276,13 @@ def flood_fill_area(start_mask: int, passable_mask: int, max_steps: int = 81) ->
 
 
 def survival_capacity(pos: int, passable_mask: int) -> tuple[int, int, int]:
-    """Compute (effective_capacity, component_mask, raw_area) with closed-chamber leaf pruning."""
+    """Compute (effective_capacity, component_mask, raw_area) for a closed chamber.
+
+    In a tree-shaped component, a legal non-repeating route from ``pos`` can only
+    follow one branch, so its exact capacity is the root's eccentricity plus one.
+    General components retain a cheap leaf penalty as a conservative dead-end
+    adjustment.
+    """
     start_bit = 1 << pos
     comp = flood_fill_component(start_bit, passable_mask | start_bit)
     raw = comp.bit_count()
@@ -284,14 +290,42 @@ def survival_capacity(pos: int, passable_mask: int) -> tuple[int, int, int]:
         return raw, comp, raw
 
     leaves = 0
+    degree_sum = 0
     m = comp & ~start_bit
     nmasks = NEIGHBOR_MASKS
     while m:
         lsb = m & -m
         idx = lsb.bit_length() - 1
-        if (nmasks[idx] & comp).bit_count() <= 1:
+        degree = (nmasks[idx] & comp).bit_count()
+        degree_sum += degree
+        if degree <= 1:
             leaves += 1
         m ^= lsb
+
+    root_degree = (nmasks[pos] & comp).bit_count()
+    degree_sum += root_degree
+    if root_degree <= 1:
+        leaves += 1
+
+    # A connected graph with |V|-1 edges is a tree. Counted degrees are twice
+    # the edge count, so this detects the exact cases where branch choice is
+    # irreversible without running a general longest-path search.
+    if degree_sum == 2 * (raw - 1):
+        visited = start_bit
+        frontier = start_bit
+        distance = 0
+        not_c0 = NOT_COL_0
+        not_c8 = NOT_COL_8
+        all_m = ALL_CELLS_MASK
+        while frontier:
+            horiz = frontier | ((frontier & not_c0) >> 1) | ((frontier & not_c8) << 1)
+            nxt = (horiz | (horiz >> COLS) | ((horiz << COLS) & all_m)) & comp & ~visited
+            if not nxt:
+                break
+            distance += 1
+            visited |= nxt
+            frontier = nxt
+        return distance + 1, comp, raw
 
     effective = raw - max(0, leaves - 1)
     return effective, comp, raw
