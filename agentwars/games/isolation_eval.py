@@ -42,7 +42,7 @@ _PORTAL_PEN = 10.0
 _POCKET_W = 20.0
 _PICKUP_W = 6.5
 _BOMB_OWN_W = 22.0
-_CUT_DISCOUNT = 1.0
+_CUT_DISCOUNT = 0.6
 
 _VOR_CACHE_LIMIT = 16384
 # Keyed by (min_pos, max_pos, pass_all) -> (vor_min, vor_max, area_min, area_max, connected, deg2_min, deg2_max, cut_min, cut_max)
