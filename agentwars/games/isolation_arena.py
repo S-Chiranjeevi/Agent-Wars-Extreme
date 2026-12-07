@@ -557,6 +557,7 @@ class IsolationArenaState(GameState):
             self.turn,
             self.pos_a,
             self.pos_b,
+            self.obstacles,
             self.trails,
             self.bomb_owner,
             self.bomb_pickup_active,

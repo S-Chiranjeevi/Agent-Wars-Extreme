@@ -43,6 +43,15 @@ from client import (
 
 REPO_ROOT = Path(__file__).resolve().parent
 LIVE_MEMORY_PATH = REPO_ROOT / "data" / "live_memory.json"
+ISOLATION_BOOK_PATH = REPO_ROOT / "agentwars" / "data" / "isolation_book.json"
+
+
+def _init_tournament_memory() -> ExperienceMemory:
+    mem = ExperienceMemory(str(LIVE_MEMORY_PATH))
+    if not LIVE_MEMORY_PATH.exists() and ISOLATION_BOOK_PATH.exists():
+        mem.load(str(ISOLATION_BOOK_PATH))
+    return mem
+
 
 # Persistent state shared across all matches in a session.
 tournament_state: dict[str, Any] = {
@@ -50,7 +59,7 @@ tournament_state: dict[str, Any] = {
     "wins": 0,
     "draws": 0,
     "losses": 0,
-    "memory": ExperienceMemory(str(LIVE_MEMORY_PATH)),
+    "memory": _init_tournament_memory(),
 }
 
 
@@ -272,8 +281,8 @@ def on_match_end(
 
     agent: Optional[IsolationMasterAgent] = match_state.get("agent")
     history = match_state.get("history", [])
-    if agent is not None and history:
-        agent.on_game_end(history, winner_int, int(match_state.get("my_player", 1)))
+    if agent is not None and (getattr(agent, "_match_history", None) or history):
+        agent.on_game_end([], winner_int, int(match_state.get("my_player", 1)))
         mem = tournament_state.get("memory")
         if isinstance(mem, ExperienceMemory):
             try:

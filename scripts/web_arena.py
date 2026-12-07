@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from agentwars.agents.isolation_agent import IsolationMasterAgent
 from agentwars.arena import run_arena
 from agentwars.core.base import BaseAgent, GameState
 from agentwars.core.baselines import GreedyHeuristicAgent, RandomAgent
@@ -32,13 +33,24 @@ from agentwars.core.minimax import AlphaBetaAgent
 from agentwars.games.breakthrough import BreakthroughState
 from agentwars.games.connect_k import ConnectKState
 from agentwars.games.dots_and_boxes import DotsAndBoxesState
+from agentwars.games.isolation_arena import (
+    ALL_CELLS_MASK,
+    CENTER_CELL,
+    NEIGHBOR_MASKS,
+    IsolationFullState,
+    chebyshev_dist,
+)
+from agentwars.games.isolation_eval import voronoi_territory
 from agentwars.games.live_game import LiveGameState
 from agentwars.games.mancala import MancalaState
 from agentwars.games.nim import NimState
 from agentwars.games.othello import OthelloState
 
 MEMORY_PATH = str(REPO_ROOT / "data" / "live_memory.json")
+ISOLATION_BOOK_PATH = REPO_ROOT / "agentwars" / "data" / "isolation_book.json"
 SHARED_MEMORY = ExperienceMemory(MEMORY_PATH)
+if not Path(MEMORY_PATH).exists() and ISOLATION_BOOK_PATH.exists():
+    SHARED_MEMORY.load(str(ISOLATION_BOOK_PATH))
 
 ELO_RATINGS: dict[str, float] = {
     "ChampionAB": 1200.0,
@@ -58,6 +70,7 @@ def _update_elo(ra: float, rb: float, score_a: float, k: float = 32.0) -> tuple[
     return ra + delta, rb - delta
 
 GAME_SPECS = {
+    "isolation9": {"label": "Isolation Arena (9x9 Fog + Bomb)", "rows": 9, "cols": 9, "factory": lambda: IsolationFullState.new_random()},
     "live3": {"label": "Grid 3x3 (k=3)", "rows": 3, "cols": 3, "factory": lambda: LiveGameState(3, 3, 3)},
     "live5": {"label": "Grid 5x5 (k=4)", "rows": 5, "cols": 5, "factory": lambda: LiveGameState(5, 5, 4)},
     "gomoku9": {"label": "Gomoku 9x9 (k=5)", "rows": 9, "cols": 9, "factory": lambda: LiveGameState(9, 9, 5)},
@@ -133,7 +146,201 @@ def play_visual_sample(game_key: str, opp_kind: str, time_limit: float) -> dict[
     }
 
 
+def _snapshot_isolation_board(st: IsolationFullState) -> list[int]:
+    """Encode 9x9 IsolationFullState cells: 0=empty, 1=A, -1=B, 2=obstacle, 3=trail, 4=bomb."""
+    cells = [0] * 81
+    for i in range(81):
+        bit = 1 << i
+        if st.obstacles & bit:
+            cells[i] = 2
+        elif st.trails & bit:
+            cells[i] = 3
+    if st.bomb_pickup_active:
+        cells[CENTER_CELL] = 4
+    if st.placed_bomb_cell >= 0:
+        cells[st.placed_bomb_cell] = 4
+    cells[st.pos_a] = 1
+    cells[st.pos_b] = -1
+    return cells
+
+
+def _iso_opponent_move(opp_kind: str, obs: Any, legal: list[Any], rng: Any) -> Any:
+    if opp_kind == "random":
+        return rng.choice(legal)
+    passable = ALL_CELLS_MASK & ~(obs.obstacles | obs.visible_trails | (1 << obs.my_pos))
+    if opp_kind in ("elite8", "mcts"):
+        opp = obs.opp_pos if obs.opp_pos is not None else obs.opp_start_pos
+        best, best_sc = legal[0], -1e18
+        for act in legal:
+            if act[0] != "move":
+                continue
+            mv, ov, ma, _ = voronoi_territory(1 << act[1], 1 << opp, passable | (1 << opp))
+            sc = 10.0 * (mv - ov) + 4.0 * ma + 3.0 * (NEIGHBOR_MASKS[act[1]] & passable).bit_count()
+            if sc > best_sc:
+                best_sc, best = sc, act
+        return best
+    if opp_kind == "sparring":
+        if obs.i_have_bomb and obs.opp_pos is not None and chebyshev_dist(obs.my_pos, obs.opp_pos) <= 2:
+            if ("bomb", 2) in legal:
+                return ("bomb", 2)
+        if obs.bomb_pickup_pos == CENTER_CELL:
+            moves = [a for a in legal if a[0] == "move"]
+            if moves:
+                return min(moves, key=lambda a: chebyshev_dist(a[1], CENTER_CELL))
+    moves = [a for a in legal if a[0] == "move"]
+    if not moves:
+        return legal[0]
+    rng.shuffle(moves)
+    return max(moves, key=lambda a: (NEIGHBOR_MASKS[a[1]] & passable).bit_count())
+
+
+def _count_blocked_mistakes() -> int:
+    return sum(
+        1
+        for actions in SHARED_MEMORY._table.values()
+        for s in actions.values()
+        if s.wins == 0 and s.draws == 0 and (s.losses >= 2 or s.penalty >= 15.0)
+    )
+
+
+def _run_isolation_competition(
+    opp_kind: str, rounds: int, games_per_round: int, time_limit: float
+) -> dict[str, Any]:
+    import random as _random
+
+    opp_labels = {
+        "champion": "SelfPlay-Master",
+        "elite8": "Voronoi-1Ply",
+        "sparring": "Bomb-Rusher",
+        "mcts": "Voronoi-1Ply",
+        "greedy": "Greedy-Mob",
+        "random": "Random-Bot",
+    }
+    opp_label = opp_labels.get(opp_kind, opp_kind)
+    champ = IsolationMasterAgent(name="IsolationMaster", max_depth=4, memory=SHARED_MEMORY)
+    opp_self = IsolationMasterAgent(name="SelfPlay-Master", max_depth=2) if opp_kind == "champion" else None
+
+    round_logs = []
+    last_frames: list[dict[str, Any]] = []
+    last_winner = 0
+    last_moves = 0
+    last_final_board = [0] * 81
+
+    for r in range(1, rounds + 1):
+        wins = draws = losses = 0
+        total_ms = 0.0
+        max_ms = 0.0
+        move_cnt = 0
+
+        for g in range(games_per_round):
+            seed = 7000 + r * 100 + g
+            rng = _random.Random(seed)
+            st = IsolationFullState.new_random(seed=seed)
+            champ.reset()
+            if opp_self is not None:
+                opp_self.reset()
+            mp = 1 if g % 2 == 0 else -1
+            frames = [{"board": _snapshot_isolation_board(st), "player": mp, "move": None, "ms": 0.0}]
+            turns = 0
+
+            while st.winner is None and turns < 160:
+                obs_m = st.to_observation(mp)
+                legal_m = st.legal_actions(mp)
+                t0 = time.perf_counter()
+                act_m = champ.choose_action_from_obs(obs_m, valid_actions=legal_m, time_limit=time_limit)
+                ms = (time.perf_counter() - t0) * 1000.0
+                total_ms += ms
+                max_ms = max(max_ms, ms)
+                move_cnt += 1
+
+                obs_o = st.to_observation(-mp)
+                legal_o = st.legal_actions(-mp)
+                if opp_self is not None:
+                    act_o = opp_self.choose_action_from_obs(obs_o, valid_actions=legal_o, time_limit=time_limit)
+                else:
+                    act_o = _iso_opponent_move(opp_kind, obs_o, legal_o, rng)
+
+                if mp == 1:
+                    st.step(act_m, act_o)
+                else:
+                    st.step(act_o, act_m)
+                turns += 1
+                frames.append({"board": _snapshot_isolation_board(st), "player": mp, "move": str(act_m), "ms": round(ms, 2)})
+
+            champ.on_game_end([], st.winner, mp)
+            if st.winner == mp:
+                wins += 1
+            elif st.winner == -mp:
+                losses += 1
+            else:
+                draws += 1
+            last_frames = frames
+            last_winner = 1 if st.winner == mp else (-1 if st.winner == -mp else 0)
+            last_moves = turns
+            last_final_board = _snapshot_isolation_board(st)
+
+        SHARED_MEMORY.prune_memory(50_000)
+        SHARED_MEMORY.save(MEMORY_PATH)
+        mistake_count = _count_blocked_mistakes()
+        avg_ms = total_ms / max(1, move_cnt)
+        round_logs.append(
+            {
+                "round": r,
+                "wins": wins,
+                "draws": draws,
+                "losses": losses,
+                "win_rate": round(wins / max(1, games_per_round) * 100.0, 1),
+                "avg_ms": round(avg_ms, 2),
+                "max_ms": round(max_ms, 2),
+                "learned_states": len(SHARED_MEMORY),
+                "blocked_mistakes": mistake_count,
+            }
+        )
+        ra = ELO_RATINGS.get("IsolationMaster", 1200.0)
+        rb = ELO_RATINGS.get(opp_label, 1200.0)
+        for _ in range(wins):
+            ra, rb = _update_elo(ra, rb, 1.0)
+        for _ in range(draws):
+            ra, rb = _update_elo(ra, rb, 0.5)
+        for _ in range(losses):
+            ra, rb = _update_elo(ra, rb, 0.0)
+        ELO_RATINGS["IsolationMaster"] = round(ra, 1)
+        ELO_RATINGS[opp_label] = round(rb, 1)
+        MATCH_HISTORY.append(
+            {
+                "game": "isolation9",
+                "round": r,
+                "champion": "IsolationMaster",
+                "opponent": opp_label,
+                "wins": wins,
+                "draws": draws,
+                "losses": losses,
+                "avg_ms": round(avg_ms, 2),
+                "max_ms": round(max_ms, 2),
+                "champion_elo": ELO_RATINGS["IsolationMaster"],
+                "opponent_elo": ELO_RATINGS[opp_label],
+            }
+        )
+
+    return {
+        "game": "isolation9",
+        "game_label": GAME_SPECS["isolation9"]["label"],
+        "opponent": opp_label,
+        "rounds": round_logs,
+        "sample": {
+            "rows": 9,
+            "cols": 9,
+            "winner": last_winner,
+            "moves": last_moves,
+            "final_board": last_final_board,
+            "frames": last_frames,
+        },
+    }
+
+
 def run_competition(game_key: str, opp_kind: str, rounds: int, games_per_round: int, time_limit: float) -> dict[str, Any]:
+    if game_key == "isolation9":
+        return _run_isolation_competition(opp_kind, rounds, games_per_round, time_limit)
     spec = GAME_SPECS[game_key]
     champ = make_agent("champion", SHARED_MEMORY)
     opp = make_agent(opp_kind, SHARED_MEMORY)
@@ -234,6 +441,9 @@ HTML_PAGE = """<!doctype html>
     .cell { width:44px; height:44px; border-radius:8px; background:#0f172a; border:1px solid var(--border); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:18px; }
     .p1 { color:var(--accent); background:#0c2742; border-color:var(--accent); }
     .p2 { color:var(--amber); background:#33220c; border-color:var(--amber); }
+    .obs { background:#334155; color:#94a3b8; border-color:#475569; }
+    .trail { background:#1e293b; color:#475569; font-size:12px; }
+    .bomb { background:#450a0a; color:#f87171; border-color:#ef4444; }
     .status { font-size:13px; color:var(--muted); margin-top:8px; }
   </style>
 </head>
@@ -247,6 +457,7 @@ HTML_PAGE = """<!doctype html>
   <div class="controls">
     <label>Game
       <select id="game">
+        <option value="isolation9" selected>Isolation Arena (9x9 Fog + Bomb)</option>
         <option value="live5">Grid 5x5 (k=4)</option>
         <option value="gomoku9">Gomoku 9x9 (k=5)</option>
         <option value="connect4">Connect-4 (6x7)</option>
@@ -261,11 +472,12 @@ HTML_PAGE = """<!doctype html>
     </label>
     <label>Opponent Bot
       <select id="opponent">
-        <option value="elite8">EliteAB-8</option>
-        <option value="sparring">SparringAB-6</option>
-        <option value="mcts">MCTS-Bot</option>
-        <option value="greedy">Greedy-Bot</option>
+        <option value="elite8">Voronoi-1Ply / EliteAB-8</option>
+        <option value="sparring">Bomb-Rusher / SparringAB-6</option>
+        <option value="mcts">Voronoi-1Ply / MCTS-Bot</option>
+        <option value="greedy">Greedy-Mob / Greedy-Bot</option>
         <option value="random">Random-Bot</option>
+        <option value="champion">SelfPlay-Master</option>
       </select>
     </label>
     <label>Rounds
@@ -309,15 +521,26 @@ async function refreshStatus() {
 
 function renderBoard(sample) {
   const el = document.getElementById('board');
-  el.style.gridTemplateColumns = `repeat(${sample.cols}, 44px)`;
+  const cellSize = sample.cols >= 9 ? 36 : 44;
+  el.style.gridTemplateColumns = `repeat(${sample.cols}, ${cellSize}px)`;
   el.innerHTML = '';
+  const isIso = sample.cols === 9 && sample.final_board.some(v => v >= 2);
   for (const v of sample.final_board) {
     const c = document.createElement('div');
-    c.className = 'cell' + (v === 1 ? ' p1' : v === -1 ? ' p2' : '');
-    c.textContent = v === 1 ? 'X' : v === -1 ? 'O' : '';
+    let cls = 'cell';
+    let txt = '';
+    if (v === 1) { cls += ' p1'; txt = isIso ? 'A' : 'X'; }
+    else if (v === -1) { cls += ' p2'; txt = isIso ? 'B' : 'O'; }
+    else if (v === 2) { cls += ' obs'; txt = '#'; }
+    else if (v === 3) { cls += ' trail'; txt = '·'; }
+    else if (v === 4) { cls += ' bomb'; txt = 'B*'; }
+    c.className = cls;
+    c.style.width = cellSize + 'px';
+    c.style.height = cellSize + 'px';
+    c.textContent = txt;
     el.appendChild(c);
   }
-  const w = sample.winner === 1 ? 'ChampionAB Won' : sample.winner === -1 ? 'Opponent Won' : 'Draw';
+  const w = sample.winner === 1 ? 'Our Agent Won' : sample.winner === -1 ? 'Opponent Won' : 'Draw';
   document.getElementById('boardInfo').textContent = `${w} in ${sample.moves} moves`;
 }
 
@@ -388,12 +611,7 @@ class ArenaHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
         elif self.path == "/api/status":
-            mistake_count = sum(
-                1
-                for actions in SHARED_MEMORY._table.values()
-                for s in actions.values()
-                if s.wins == 0 and s.draws == 0 and (s.losses >= 3 or (s.losses >= 2 and s.penalty >= 35.0))
-            )
+            mistake_count = _count_blocked_mistakes()
             self._send_json(
                 {
                     "learned_states": len(SHARED_MEMORY),
@@ -508,7 +726,11 @@ def main() -> None:
         parser.error("non-loopback --host requires explicit --allow-remote")
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
-    server = ThreadingHTTPServer((args.host, args.port), ArenaHandler)
+
+    class _StrictServer(ThreadingHTTPServer):
+        allow_reuse_address = False
+
+    server = _StrictServer((args.host, args.port), ArenaHandler)
     server.allow_remote = args.allow_remote
     print(f"AgentWars Browser Arena listening on http://{args.host}:{args.port}", flush=True)
     server.serve_forever()

@@ -159,6 +159,9 @@ def build_runner(
     )
 
 
+ISOLATION_BOOK_PATH = REPO_ROOT / "agentwars" / "data" / "isolation_book.json"
+
+
 def build_isolation_runner(
     time_limit: float = 3.4,
     memory_path: Optional[str] = None,
@@ -167,13 +170,16 @@ def build_isolation_runner(
     """Construct the multi-match competition runner for AgentWars 2026 Isolation Arena."""
     mem_file = memory_path or str(REPO_ROOT / "data" / "live_memory.json")
     log_dir = match_log_dir if match_log_dir is not None else (REPO_ROOT / "data" / "match_logs")
+    memory = ExperienceMemory(mem_file)
+    if not os.path.exists(mem_file) and ISOLATION_BOOK_PATH.exists():
+        memory.load(str(ISOLATION_BOOK_PATH))
     return CompetitionRunner(
         parser=parse_isolation_raw_state,
-        agent=IsolationMasterAgent(name="IsolationMaster"),
+        agent=IsolationMasterAgent(name="IsolationMaster", memory=memory),
         memory_path=mem_file,
         time_limit=time_limit,
         match_log_dir=log_dir,
-        agent_factory=lambda: IsolationMasterAgent(name="IsolationMaster"),
+        agent_factory=lambda: IsolationMasterAgent(name="IsolationMaster", memory=memory),
     )
 
 

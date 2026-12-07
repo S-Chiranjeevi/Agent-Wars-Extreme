@@ -294,3 +294,48 @@ def test_play_py_official_client_lifecycle() -> None:
     play.on_match_end(end, m_state, t_state)
     assert t_state["matches"] == 1
     assert t_state["wins"] == 1
+
+
+def test_d4_pattern_mistake_learning_blocks_repeated_blunders(tmp_path) -> None:
+    from agentwars.agents.isolation_agent import canonical_local_pattern
+    from agentwars.core.memory import ExperienceMemory
+
+    mem_path = str(tmp_path / "iso_mistakes.json")
+    mem = ExperienceMemory(mem_path)
+    agent = IsolationMasterAgent(memory=mem)
+
+    # Top-right corner trap geometry around (0,7): (0,8) is corner trap, (1,7) & (1,6) are open
+    obstacles = (1 << rc_cell(2, 6))
+    trails = (1 << rc_cell(0, 6)) | (1 << rc_cell(1, 8))
+    my_pos = rc_cell(0, 7)
+    blunder_act = ("move", rc_cell(0, 8))
+
+    p_key, p_act = canonical_local_pattern(my_pos, obstacles, trails, -1, None, blunder_act)
+    # Simulate two matches where this exact final blunder led to a loss
+    for _ in range(2):
+        agent.on_game_end([(p_key, p_act, 1)], winner=-1, my_player=1)
+
+    assert mem.is_known_mistake(p_key, p_act)
+
+    # Now test a 90-degree rotated equivalent trap in bottom-right corner (7,8) -> (8,8)!
+    rot_obs = (1 << rc_cell(6, 6))
+    rot_trails = (1 << rc_cell(6, 8)) | (1 << rc_cell(8, 7))
+    rot_pos = rc_cell(7, 8)
+    rot_blunder = ("move", rc_cell(8, 8))
+    rp_key, rp_act = canonical_local_pattern(rot_pos, rot_obs, rot_trails, -1, None, rot_blunder)
+    assert rp_key == p_key and rp_act == p_act
+    assert mem.is_known_mistake(rp_key, rp_act)
+
+    # Ensure IsolationMasterAgent filters out the learned blunder when safe alternatives exist
+    from agentwars.games.isolation_arena import IsolationArenaState
+    st = IsolationArenaState(
+        turn=12,
+        pos_a=rot_pos,
+        pos_b=rc_cell(2, 2),
+        obstacles=rot_obs,
+        trails=rot_trails,
+        player=1,
+        my_player=1,
+    )
+    chosen = agent.choose_action(st, valid_actions=[rot_blunder, ("move", rc_cell(7, 7))], time_limit=0.2)
+    assert chosen != rot_blunder

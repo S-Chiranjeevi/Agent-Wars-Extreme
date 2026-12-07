@@ -12,6 +12,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from agentwars.agents.isolation_agent import IsolationMasterAgent
+from agentwars.core.memory import ExperienceMemory
 from agentwars.games.isolation_arena import (
     ALL_CELLS_MASK,
     BLAST_MASKS,
@@ -99,8 +100,9 @@ ARCHETYPES = {
 
 
 def run_benchmark(games_per_archetype: int = 20, time_limit: float = 0.25) -> dict[str, dict[str, float]]:
-    rng = random.Random(2026)
-    master = IsolationMasterAgent()
+    book_path = REPO_ROOT / "agentwars" / "data" / "isolation_book.json"
+    memory = ExperienceMemory(str(book_path)) if book_path.exists() else ExperienceMemory()
+    master = IsolationMasterAgent(memory=memory)
     results: dict[str, dict[str, float]] = {}
 
     total_w = 0

@@ -39,6 +39,90 @@ _LOWER = 1
 _UPPER = 2
 
 
+def _d4_transform_coord(dr: int, dc: int, mode: int) -> tuple[int, int]:
+    """Apply dihedral D4 symmetry mode (0..7) to relative coordinates in [-2, 2]."""
+    if mode == 0:
+        return dr, dc
+    if mode == 1:
+        return dr, -dc
+    if mode == 2:
+        return -dr, dc
+    if mode == 3:
+        return -dr, -dc
+    if mode == 4:
+        return dc, -dr
+    if mode == 5:
+        return -dc, dr
+    if mode == 6:
+        return dc, dr
+    return -dc, -dr
+
+
+def canonical_local_pattern(
+    my_pos: int,
+    obstacles: int,
+    trails: int,
+    placed_bomb_cell: int,
+    opp_pos: Optional[int],
+    action: Action,
+) -> tuple[Hashable, Any]:
+    """Build a D4-canonicalized 5x5 local geometry key + transformed action.
+
+    Encodes walls/obstacles (1), trails (2), placed bomb (4), opponent (3), and open (0)
+    in the 5x5 neighborhood around `my_pos`, folded across all 8 dihedral symmetries so
+    any tactical corner/pocket/bomb blunder generalizes across the entire 9x9 board.
+    """
+    mr, mc = divmod(my_pos, 9)
+    grid: list[int] = []
+    for dr in range(-2, 3):
+        r = mr + dr
+        for dc in range(-2, 3):
+            c = mc + dc
+            if not (0 <= r < 9 and 0 <= c < 9):
+                grid.append(1)  # board edge wall
+                continue
+            idx = r * 9 + c
+            bit = 1 << idx
+            if opp_pos is not None and idx == opp_pos:
+                grid.append(3)
+            elif idx == placed_bomb_cell:
+                grid.append(4)
+            elif obstacles & bit:
+                grid.append(1)
+            elif trails & bit:
+                grid.append(2)
+            else:
+                grid.append(0)
+
+    kind, val = action
+    if kind == "move":
+        tr, tc = divmod(val, 9)
+        adr, adc = tr - mr, tc - mc
+    else:
+        adr, adc = 0, 0
+
+    best_patch: Optional[tuple[int, ...]] = None
+    best_act: Any = None
+    for mode in range(8):
+        t_cells = [0] * 25
+        for i, v in enumerate(grid):
+            if v == 0:
+                continue
+            dr, dc = divmod(i, 5)
+            ndr, ndc = _d4_transform_coord(dr - 2, dc - 2, mode)
+            t_cells[(ndr + 2) * 5 + (ndc + 2)] = v
+        patch = tuple(t_cells)
+        if kind == "move":
+            t_act: Any = ("rel", _d4_transform_coord(adr, adc, mode))
+        else:
+            t_act = ("bomb", val)
+        if best_patch is None or patch < best_patch or (patch == best_patch and t_act < best_act):
+            best_patch = patch
+            best_act = t_act
+
+    return ("iso5x5", best_patch), best_act
+
+
 class _SearchTimeout(Exception):
     """Internal exception raised when iterative deepening exhausts its deadline."""
 
@@ -375,11 +459,13 @@ class IsolationMasterAgent(BaseAgent):
         self._tt: OrderedDict[Hashable, tuple[int, int, float, Any]] = OrderedDict()
         self._nodes: int = 0
         self._deadline: float = 0.0
+        self._match_history: list[tuple[Hashable, Any, int]] = []
         self.last_search = SearchMetrics(engine="isolation-id")
 
     def reset(self) -> None:
         self.belief.reset()
         self._tt.clear()
+        self._match_history.clear()
 
     def on_game_end(
         self,
@@ -387,8 +473,20 @@ class IsolationMasterAgent(BaseAgent):
         winner: Optional[int],
         my_player: int,
     ) -> None:
-        if history and self.memory is not None:
-            self.memory.record_game(history, winner=winner, my_player=my_player)
+        combined = history if history else self._match_history
+        if combined and self.memory is not None:
+            self.memory.record_game(combined, winner=winner, my_player=my_player)
+        self._match_history.clear()
+
+    def _is_proven_local_mistake(self, key: Hashable, action: Any) -> bool:
+        """Require >=2 pure-loss games before hard-banning an abstract 5x5 local pattern."""
+        bucket = self.memory._table.get(repr(key))
+        if not bucket:
+            return False
+        st = bucket.get(str(action)) or bucket.get(repr(action))
+        if st is None:
+            return False
+        return st.wins == 0 and st.draws == 0 and st.losses >= 2 and st.penalty >= 30.0
 
     def _check_time(self) -> None:
         if time.perf_counter() >= self._deadline:
@@ -529,14 +627,47 @@ class IsolationMasterAgent(BaseAgent):
         if not move_actions:
             return best_bomb_act if best_bomb_act is not None else actions[0]
 
-        # 2. Avoid known ExperienceMemory mistakes when safe moves exist
+        # 2. Avoid active opponent bomb blasts AND known ExperienceMemory mistakes
         root_key = state.state_key()
-        safe_moves = [
-            a for a in move_actions if not self.memory.is_known_mistake(root_key, a)
-        ]
-        search_moves = state.order_actions(safe_moves if safe_moves else move_actions)
+        safe_moves = list(move_actions)
+        if (
+            state.placed_bomb_cell >= 0
+            and state.placed_bomb_blast_turn < 0
+            and state.turn >= state.placed_bomb_placed_turn + 2
+        ):
+            blast_mask = BLAST_MASKS[state.placed_bomb_cell]
+            outside_blast = [a for a in safe_moves if not (blast_mask & (1 << a[1]))]
+            if outside_blast:
+                safe_moves = outside_blast
+
+        opp_vis_for_pat = opp_pos if opp_visible else None
+        if self.memory._table:
+            non_mistake: list[Action] = []
+            for a in safe_moves:
+                if opp_visible and self.memory.is_known_mistake(root_key, a):
+                    continue
+                p_key, p_act = canonical_local_pattern(
+                    my_pos,
+                    state.obstacles,
+                    state.trails,
+                    state.placed_bomb_cell,
+                    opp_vis_for_pat,
+                    a,
+                )
+                if not self._is_proven_local_mistake(p_key, p_act):
+                    non_mistake.append(a)
+            if non_mistake:
+                safe_moves = non_mistake
+
+        search_moves = state.order_actions(safe_moves)
 
         contest_pickup = should_contest_bomb_pickup(state, my_player)
+        if contest_pickup:
+            center_exits = (
+                NEIGHBOR_MASKS[CENTER_CELL] & ~state._blocked_for(my_player) & ~(1 << my_pos)
+            ).bit_count()
+            if center_exits <= 1:
+                contest_pickup = False
 
         if opp_visible:
             # Simultaneous Iterative Deepening Search
@@ -603,6 +734,19 @@ class IsolationMasterAgent(BaseAgent):
 
         if best_bomb_act is not None and best_bomb_score > 45.0 and best_value < 130.0:
             best_action = best_bomb_act
+
+        # Record exact state (when opponent visible) and D4-canonical 5x5 local pattern
+        p_key, p_act = canonical_local_pattern(
+            my_pos,
+            state.obstacles,
+            state.trails,
+            state.placed_bomb_cell,
+            opp_vis_for_pat,
+            best_action,
+        )
+        if opp_visible:
+            self._match_history.append((root_key, best_action, my_player))
+        self._match_history.append((p_key, p_act, my_player))
 
         self.last_search = SearchMetrics(
             engine="isolation-id",
@@ -857,6 +1001,14 @@ class IsolationMasterAgent(BaseAgent):
 
                 if n_winner is not None:
                     v = WIN_SCORE if n_winner == my_player else (-WIN_SCORE if n_winner == -my_player else 0.0)
+                elif (
+                    n_pb_cell >= 0
+                    and n_pb_blast < 0
+                    and (n_pb_placed + 2 <= turn <= n_pb_placed + 5)
+                    and (BLAST_MASKS[n_pb_cell] & (1 << (n_pos_a if my_player == 1 else n_pos_b)))
+                ):
+                    # Active opponent bomb (cd in 2..5) could detonate right after this turn!
+                    v = -250_000.0
                 else:
                     v = self._alphabeta_raw(
                         n_pos_a,
@@ -896,14 +1048,15 @@ class IsolationMasterAgent(BaseAgent):
         self._store_tt(tt_key, depth, flag, best_val, best_move)
         return best_val
 
-    def _fog_survival_2ply(self, pos: int, passable: int) -> tuple[int, int]:
-        """Fast 2-step self-survival check returning (best_cap_2step, best_deg_2step)."""
+    def _fog_survival_2ply(self, pos: int, passable: int) -> tuple[int, int, int]:
+        """Fast 2-step self-survival check returning (best_cap_2step, best_deg_2step, good_branches)."""
         m1 = NEIGHBOR_MASKS[pos] & passable
         if not m1:
-            return 0, 0
+            return 0, 0, 0
         pass2 = passable & ~(1 << pos)
         best_cap = 0
         best_deg = 0
+        good_branches = 0
         while m1:
             lsb = m1 & -m1
             nxt = lsb.bit_length() - 1
@@ -911,10 +1064,12 @@ class IsolationMasterAgent(BaseAgent):
             d2 = (NEIGHBOR_MASKS[nxt] & pass2).bit_count()
             if d2 > best_deg:
                 best_deg = d2
+            if d2 >= 3:
+                good_branches += 1
             cap2, _, _ = survival_capacity(nxt, pass2)
             if cap2 > best_cap:
                 best_cap = cap2
-        return best_cap, best_deg
+        return best_cap, best_deg, good_branches
 
     def _eval_fog_move(
         self,
@@ -937,7 +1092,7 @@ class IsolationMasterAgent(BaseAgent):
 
         # 1. Survival capacity & 2-ply continuation safety (prevents self-trapping)
         cap1, _, raw1 = survival_capacity(target, passable)
-        cap2, deg2 = self._fog_survival_2ply(target, passable)
+        cap2, deg2, good_branches = self._fog_survival_2ply(target, passable)
 
         # 2. Local open-space density inside target's 5x5 neighborhood
         local_open = (VIEW_MASKS[target] & passable).bit_count()
@@ -963,28 +1118,41 @@ class IsolationMasterAgent(BaseAgent):
             + 5.5 * deg1
             + 3.0 * deg2
             + 1.4 * local_open
-            + _CELL_CENTRALITY[target] * (4.0 if belief_uncertain else 2.0)
+            + _CELL_CENTRALITY[target] * (4.2 if belief_uncertain else 2.0)
         )
 
-        # Gentle edge/corner discipline in open play
+        # Strong edge/corner discipline when plenty of interior space exists
         if in_corner:
-            score -= 18.0
+            score -= 28.0 if cap1 > 16 else 18.0
         elif on_edge:
-            score -= 6.0
+            score -= 14.0 if (deg1 <= 4 and cap1 > 16) else 6.0
 
-        # Severe penalties for stepping into low-mobility dead ends / pockets
+        # Severe penalties for stepping into low-mobility dead ends / narrowing funnels
         if deg1 == 1:
             score -= 45.0
         elif deg1 == 2:
-            score -= 12.0
+            score -= 14.0
         if deg2 == 0:
             score -= 160.0
         elif deg2 == 1:
             score -= 40.0
+        if good_branches == 0 and cap1 > 12:
+            score -= 18.0
         if cap1 <= 10:
             score -= (12 - cap1) * 18.0
         if raw1 > 0 and cap2 < raw1 * 0.65:
             score -= (raw1 - cap2) * 8.0
+
+        # Soft learned bias from D4-canonicalized ExperienceMemory (caution on losing shapes)
+        if self.memory._table:
+            p_key, p_act = canonical_local_pattern(
+                my_pos, state.obstacles, state.trails, state.placed_bomb_cell, None, ("move", target)
+            )
+            raw_bias = self.memory.get_bias(p_key, p_act)
+            if raw_bias < 0.0:
+                score += max(-15.0, raw_bias * 0.5)
+            elif raw_bias > 0.0:
+                score += min(1.5, raw_bias * 0.08)
 
         # Avoid opponent placed bomb blast zone (heavy lethal hazard penalty)
         if state.placed_bomb_cell >= 0 and state.placed_bomb_blast_turn < 0:
