@@ -1,15 +1,21 @@
-"""Winning Isolation Arena agent: Belief-State Tracking + Simultaneous Maximin Search."""
+"""Winning Isolation Arena agent: Bayesian Belief Tracking + Iterative Deepening Simultaneous Search."""
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from itertools import islice
+import math
 import time
-from typing import Any, Optional
+from typing import Any, Hashable, Optional
 
 from agentwars.core.base import BaseAgent, GameState
+from agentwars.core.memory import ExperienceMemory
+from agentwars.core.metrics import SearchMetrics
 from agentwars.games.isolation_arena import (
     ALL_CELLS_MASK,
     BLAST_MASKS,
     CENTER_CELL,
+    NEIGHBOR_LISTS,
     NEIGHBOR_MASKS,
     VIEW_MASKS,
     Action,
@@ -19,16 +25,25 @@ from agentwars.games.isolation_arena import (
     chebyshev_dist,
 )
 from agentwars.games.isolation_eval import (
+    _CELL_CENTRALITY,
     WIN_SCORE,
     evaluate_isolation_state,
-    flood_fill_area,
+    survival_capacity,
     voronoi_territory,
 )
 from agentwars.agents.isolation_bomb import best_bomb_countdown, should_contest_bomb_pickup
 
+_EXACT = 0
+_LOWER = 1
+_UPPER = 2
+
+
+class _SearchTimeout(Exception):
+    """Internal exception raised when iterative deepening exhausts its deadline."""
+
 
 class BeliefTracker:
-    """Maintains opponent position belief set & remembered trails under 5x5 fog of war."""
+    """Bayesian + bitboard belief tracker under 5x5 fog of war and global bomb deductions."""
 
     def __init__(self) -> None:
         self.reset()
@@ -37,14 +52,61 @@ class BeliefTracker:
         self.turn: int = 0
         self.remembered_trails: int = 0
         self.opp_belief_mask: int = 0
+        self.opp_probs: list[float] = [0.0] * 81
         self.last_seen_opp_pos: Optional[int] = None
         self.last_seen_turn: int = 0
         self.opp_has_bomb: bool = False
+        self.prev_pickup_active: bool = False
         self.last_placed_bomb_cell: Optional[int] = None
+
+    def _normalize_probs(self, mask: int) -> None:
+        total = 0.0
+        for idx in range(81):
+            if mask & (1 << idx):
+                total += self.opp_probs[idx]
+            else:
+                self.opp_probs[idx] = 0.0
+        if total > 0.0:
+            inv = 1.0 / total
+            for idx in range(81):
+                if self.opp_probs[idx] > 0.0:
+                    self.opp_probs[idx] *= inv
+        elif mask:
+            cnt = mask.bit_count()
+            u = 1.0 / cnt
+            for idx in range(81):
+                self.opp_probs[idx] = u if (mask & (1 << idx)) else 0.0
+
+    def top_k_opponent_cells(self, k: int = 3) -> list[tuple[int, float]]:
+        """Return up to `k` highest-probability (cell, weight) opponent hypotheses."""
+        if self.last_seen_opp_pos is not None and self.last_seen_turn == self.turn:
+            return [(self.last_seen_opp_pos, 1.0)]
+        cands = [
+            (idx, self.opp_probs[idx])
+            for idx in range(81)
+            if (self.opp_belief_mask & (1 << idx)) and self.opp_probs[idx] > 0.0
+        ]
+        if not cands:
+            m = self.opp_belief_mask
+            out: list[tuple[int, float]] = []
+            while m and len(out) < k:
+                lsb = m & -m
+                out.append((lsb.bit_length() - 1, 1.0))
+                m ^= lsb
+            w = 1.0 / max(1, len(out))
+            return [(c, w) for c, _ in out]
+        cands.sort(key=lambda item: item[1], reverse=True)
+        top = cands[:k]
+        s = sum(w for _, w in top)
+        return [(c, w / s) for c, w in top] if s > 0.0 else top
+
+    def most_likely_opp_pos(self, fallback: int = CENTER_CELL) -> int:
+        top = self.top_k_opponent_cells(1)
+        return top[0][0] if top else fallback
 
     def update(self, obs: IsolationObservation) -> tuple[int, int]:
         """Update belief state from current observation; return (opp_belief_mask, known_trails)."""
-        # Detect bomb blast clearing trails
+        # 1. Detect bomb blast clearing trails
         if self.last_placed_bomb_cell is not None and obs.placed_bomb_cell is None:
             self.remembered_trails &= ~BLAST_MASKS[self.last_placed_bomb_cell]
             self.last_placed_bomb_cell = None
@@ -54,32 +116,86 @@ class BeliefTracker:
         if obs.bomb_pickup_pos == CENTER_CELL:
             self.remembered_trails &= ~(1 << CENTER_CELL)
 
-        # Update remembered trails with currently visible 5x5 window
+        # 2. Merge currently visible 5x5 trails
         self.remembered_trails = (self.remembered_trails & ~obs.visible_mask) | obs.visible_trails
 
         passable = ALL_CELLS_MASK & ~(obs.obstacles | self.remembered_trails | (1 << obs.my_pos))
         if obs.placed_bomb_cell is not None:
             passable &= ~(1 << obs.placed_bomb_cell)
 
+        # 3. Global bomb pickup / placement deductions
+        opp_picked_bomb_prev = (
+            self.prev_pickup_active
+            and obs.bomb_pickup_pos is None
+            and not obs.i_have_bomb
+            and not (obs.visible_trails & (1 << CENTER_CELL))
+            and obs.placed_bomb_cell is None
+        )
+        if opp_picked_bomb_prev:
+            self.opp_has_bomb = True
+
+        opp_placed_bomb_prev = (
+            obs.placed_bomb_cell is not None
+            and obs.placed_bomb_placed_turn == obs.turn - 1
+            and obs.my_bomb_countdown is None
+        )
+        if opp_placed_bomb_prev:
+            self.opp_has_bomb = False
+
         if obs.opp_pos is not None:
             self.opp_belief_mask = 1 << obs.opp_pos
+            self.opp_probs = [0.0] * 81
+            self.opp_probs[obs.opp_pos] = 1.0
             self.last_seen_opp_pos = obs.opp_pos
             self.last_seen_turn = obs.turn
+            if obs.turn > 1 and obs.opp_pos == CENTER_CELL and self.prev_pickup_active:
+                self.opp_has_bomb = True
+        elif obs.turn <= 1 or self.opp_belief_mask == 0:
+            self.opp_belief_mask = 1 << obs.opp_start_pos
+            self.opp_probs = [0.0] * 81
+            self.opp_probs[obs.opp_start_pos] = 1.0
         else:
-            if self.opp_belief_mask == 0 or obs.turn <= 1:
-                self.opp_belief_mask = 1 << obs.opp_start_pos
+            if opp_placed_bomb_prev and obs.placed_bomb_cell is not None:
+                # Opponent stayed at placed_bomb_cell last turn, so now is 1 step away
+                new_mask = NEIGHBOR_MASKS[obs.placed_bomb_cell] & passable & ~obs.visible_mask
+                self.opp_belief_mask = new_mask or (passable & ~obs.visible_mask)
+                self.opp_probs = [0.0] * 81
+                self._normalize_probs(self.opp_belief_mask)
+            elif opp_picked_bomb_prev:
+                # Opponent stepped onto CENTER_CELL last turn, so now is 1 step away
+                new_mask = NEIGHBOR_MASKS[CENTER_CELL] & passable & ~obs.visible_mask
+                self.opp_belief_mask = new_mask or (passable & ~obs.visible_mask)
+                self.opp_probs = [0.0] * 81
+                self._normalize_probs(self.opp_belief_mask)
             else:
-                # Opponent could have moved 1 step or stayed (only if they placed a bomb)
-                dilated = bitboard_dilate(self.opp_belief_mask)
-                if obs.placed_bomb_cell is not None and obs.placed_bomb_placed_turn == obs.turn - 1:
-                    # Opponent placed bomb last turn -> they stayed on placed_bomb_cell!
-                    dilated = 1 << obs.placed_bomb_cell
-                # Opponent cannot be inside our 5x5 view if opp_pos is None!
-                self.opp_belief_mask = dilated & passable & ~obs.visible_mask
-                if self.opp_belief_mask == 0:
-                    # Fallback to any passable cell outside our view
-                    self.opp_belief_mask = passable & ~obs.visible_mask
+                # Propagate Bayesian probability mass across 8-neighbors
+                new_probs = [0.0] * 81
+                m = self.opp_belief_mask
+                while m:
+                    lsb = m & -m
+                    u = lsb.bit_length() - 1
+                    m ^= lsb
+                    p_u = self.opp_probs[u]
+                    if p_u <= 0.0:
+                        continue
+                    neigh = NEIGHBOR_MASKS[u] & passable
+                    cnt = neigh.bit_count()
+                    if cnt > 0:
+                        share = p_u / cnt
+                        nm = neigh
+                        while nm:
+                            n_lsb = nm & -nm
+                            v = n_lsb.bit_length() - 1
+                            new_probs[v] += share
+                            nm ^= n_lsb
+                dilated = bitboard_dilate(self.opp_belief_mask) & passable & ~obs.visible_mask
+                if dilated == 0:
+                    dilated = passable & ~obs.visible_mask
+                self.opp_belief_mask = dilated
+                self.opp_probs = new_probs
+                self._normalize_probs(self.opp_belief_mask)
 
+        self.prev_pickup_active = (obs.bomb_pickup_pos == CENTER_CELL)
         self.turn = obs.turn
         return self.opp_belief_mask, self.remembered_trails
 
@@ -184,16 +300,64 @@ def _simulate_simultaneous_step(
 
 
 class IsolationMasterAgent(BaseAgent):
-    """Competition-grade Isolation Arena agent with Belief Tracking + Maximin Search."""
+    """Competition-grade Isolation Arena agent: Belief Tracking + ID Simultaneous Search + Memory."""
 
     name: str = "IsolationMaster"
 
-    def __init__(self, name: str = "IsolationMaster") -> None:
+    def __init__(
+        self,
+        name: str = "IsolationMaster",
+        max_depth: int = 4,
+        tt_capacity: int = 100_000,
+        memory: Optional[ExperienceMemory] = None,
+    ) -> None:
         self.name = name
+        self.max_depth = max_depth
+        self.tt_capacity = tt_capacity
+        self.memory = memory if memory is not None else ExperienceMemory()
         self.belief = BeliefTracker()
+        self._tt: OrderedDict[Hashable, tuple[int, int, float, Any]] = OrderedDict()
+        self._nodes: int = 0
+        self._deadline: float = 0.0
+        self.last_search = SearchMetrics(engine="isolation-id")
 
     def reset(self) -> None:
         self.belief.reset()
+        self._tt.clear()
+
+    def on_game_end(
+        self,
+        history: list[tuple[Hashable, Any, int]],
+        winner: Optional[int],
+        my_player: int,
+    ) -> None:
+        if history and self.memory is not None:
+            self.memory.record_game(history, winner=winner, my_player=my_player)
+
+    def _check_time(self) -> None:
+        if time.perf_counter() >= self._deadline:
+            raise _SearchTimeout()
+
+    def _store_tt(
+        self,
+        key: Hashable,
+        depth: int,
+        flag: int,
+        value: float,
+        best_act: Any,
+    ) -> None:
+        if self.tt_capacity <= 0:
+            return
+        old = self._tt.get(key)
+        if old is not None:
+            if depth >= old[0]:
+                self._tt[key] = (depth, flag, value, best_act)
+            self._tt.move_to_end(key)
+            return
+        if len(self._tt) >= self.tt_capacity:
+            victim = min(islice(self._tt.keys(), 16), key=lambda k: self._tt[k][0])
+            del self._tt[victim]
+        self._tt[key] = (depth, flag, value, best_act)
 
     def choose_action_from_obs(
         self,
@@ -206,22 +370,10 @@ class IsolationMasterAgent(BaseAgent):
             self.belief.reset()
         opp_belief_mask, known_trails = self.belief.update(obs)
 
-        # Pick representative opponent position (closest or most central in belief set)
         if obs.opp_pos is not None:
             rep_opp = obs.opp_pos
         else:
-            # Pick cell in opp_belief_mask closest to my_pos for conservative defense
-            m = opp_belief_mask
-            rep_opp = obs.opp_start_pos
-            best_d = 999
-            while m:
-                lsb = m & -m
-                idx = lsb.bit_length() - 1
-                d = chebyshev_dist(obs.my_pos, idx)
-                if d < best_d:
-                    best_d = d
-                    rep_opp = idx
-                m ^= lsb
+            rep_opp = self.belief.most_likely_opp_pos(fallback=obs.opp_start_pos)
 
         pos_a = obs.my_pos if obs.my_player == 1 else rep_opp
         pos_b = obs.my_pos if obs.my_player == -1 else rep_opp
@@ -233,7 +385,14 @@ class IsolationMasterAgent(BaseAgent):
             if (pb_cell >= 0 and pb_placed >= 0 and obs.my_bomb_countdown is not None)
             else -1
         )
-        pb_owner = obs.my_player if obs.my_bomb_countdown is not None else (-obs.my_player if pb_cell >= 0 else 0)
+        pb_owner = (
+            obs.my_player
+            if obs.my_bomb_countdown is not None
+            else (-obs.my_player if pb_cell >= 0 else 0)
+        )
+        eff_bomb_owner = obs.bomb_owner
+        if eff_bomb_owner == 0 and self.belief.opp_has_bomb and not obs.i_have_bomb:
+            eff_bomb_owner = -obs.my_player
 
         state = IsolationArenaState(
             turn=obs.turn,
@@ -241,7 +400,7 @@ class IsolationMasterAgent(BaseAgent):
             pos_b=pos_b,
             obstacles=obs.obstacles,
             trails=known_trails,
-            bomb_owner=obs.bomb_owner,
+            bomb_owner=eff_bomb_owner,
             bomb_pickup_active=(obs.bomb_pickup_pos is not None),
             placed_bomb_cell=pb_cell,
             placed_bomb_owner=pb_owner,
@@ -261,24 +420,35 @@ class IsolationMasterAgent(BaseAgent):
         time_limit: float = 3.4,
     ) -> Any:
         start = time.perf_counter()
-        deadline = start + max(0.05, time_limit - 0.15)
-
-        if not isinstance(state, IsolationArenaState):
-            actions = list(valid_actions) if valid_actions is not None else state.legal_actions()
-            return actions[0]
-
-        my_player = state.current_player()
+        self._nodes = 0
+        completed_depth = 0
         actions = list(valid_actions) if valid_actions is not None else state.legal_actions()
         if not actions:
             raise ValueError("No valid actions available")
         if len(actions) == 1:
+            self.last_search = SearchMetrics(
+                engine="isolation-id", nodes=0, completed_depth=0, iterations=0,
+                elapsed_seconds=time.perf_counter() - start,
+            )
             return actions[0]
 
+        if not isinstance(state, IsolationArenaState):
+            return actions[0]
+
+        safety_buffer = (
+            min(0.15, max(0.05, time_limit * 0.05))
+            if time_limit >= 0.5
+            else max(0.015, time_limit * 0.15)
+        )
+        budget = max(0.02, time_limit - safety_buffer)
+        self._deadline = start + budget
+
+        my_player = state.current_player()
         my_pos = state.pos_a if my_player == 1 else state.pos_b
         opp_pos = state.pos_b if my_player == 1 else state.pos_a
         opp_visible = (VIEW_MASKS[my_pos] & (1 << opp_pos)) != 0 or state.turn == 1
 
-        # 1. Bomb tactical check (escape or trap)
+        # 1. Tactical bomb check (forced 3x3 trap or survival wall-break)
         bomb_actions = [a for a in actions if a[0] == "bomb"]
         move_actions = [a for a in actions if a[0] == "move"]
 
@@ -293,164 +463,348 @@ class IsolationMasterAgent(BaseAgent):
                     best_bomb_act = cand_b
                     best_bomb_score = b_score
 
+        if best_bomb_act is not None and best_bomb_score >= 120.0:
+            self.last_search = SearchMetrics(
+                engine="isolation-bomb-trap", nodes=1, completed_depth=1, iterations=1,
+                elapsed_seconds=time.perf_counter() - start,
+            )
+            return best_bomb_act
+
         if not move_actions:
             return best_bomb_act if best_bomb_act is not None else actions[0]
 
-        # 2. Simultaneous Maximin Search when opponent is visible (or close)
-        opp_moves_mask = NEIGHBOR_MASKS[opp_pos] & ~state._blocked_for(-my_player)
-        opp_actions: list[Action] = []
-        m = opp_moves_mask
-        while m:
-            lsb = m & -m
-            opp_actions.append(("move", lsb.bit_length() - 1))
-            m ^= lsb
-        if not opp_actions:
-            return move_actions[0]
-
-        ordered_my = state.order_actions(move_actions)
-        best_action: Action = ordered_my[0]
-        best_value = -1e18
+        # 2. Avoid known ExperienceMemory mistakes when safe moves exist
+        root_key = state.state_key()
+        safe_moves = [
+            a for a in move_actions if not self.memory.is_known_mistake(root_key, a)
+        ]
+        search_moves = state.order_actions(safe_moves if safe_moves else move_actions)
 
         contest_pickup = should_contest_bomb_pickup(state, my_player)
 
-        for my_act in ordered_my:
-            if time.perf_counter() >= deadline:
-                break
+        if opp_visible:
+            # Simultaneous Iterative Deepening Search
+            opp_moves_mask = NEIGHBOR_MASKS[opp_pos] & ~state._blocked_for(-my_player)
+            opp_actions: list[Action] = []
+            m = opp_moves_mask
+            while m:
+                lsb = m & -m
+                opp_actions.append(("move", lsb.bit_length() - 1))
+                m ^= lsb
+            if not opp_actions:
+                return search_moves[0]
 
-            if opp_visible:
-                # Full simultaneous matrix row evaluation
-                worst = 1e18
-                total = 0.0
-                for opp_act in opp_actions:
-                    nxt = _simulate_simultaneous_step(state, my_player, my_act, opp_act)
-                    val = self._search_2ply(nxt, my_player, deadline)
-                    if val < worst:
-                        worst = val
-                    total += val
-                avg = total / len(opp_actions)
-                row_score = 0.72 * worst + 0.28 * avg
-            else:
-                # Fog-of-war: evaluate Voronoi against belief mask + self-area safety
-                row_score = self._eval_fog_move(state, my_player, my_act[1])
+            # Full depth 1..2 in normal play, extend to depth 4 in narrow endgames
+            eff_max_depth = (
+                max(self.max_depth, 4)
+                if (len(search_moves) <= 3 or len(opp_actions) <= 3)
+                else min(self.max_depth, 2)
+            )
+            best_action = search_moves[0]
+            best_value = -1e18
 
-            if contest_pickup and my_act[1] == CENTER_CELL:
-                row_score += 25.0
+            for depth in range(1, eff_max_depth + 1):
+                if time.perf_counter() >= self._deadline:
+                    break
+                if depth >= 3 and (time.perf_counter() - start) > 0.55 * budget and len(search_moves) > 4:
+                    break
+                try:
+                    cur_best, cur_val = self._search_simultaneous_root(
+                        state, my_player, search_moves, opp_actions, depth, contest_pickup
+                    )
+                    if depth == 1 or best_value <= -1e17:
+                        best_action = cur_best
+                        best_value = cur_val
+                    else:
+                        # Blend 1-ply immediate certainty with deeper lookahead to avoid horizon distortion
+                        best_action = cur_best
+                        best_value = 0.35 * best_value + 0.65 * cur_val
+                    completed_depth = depth
+                    search_moves = [best_action] + [a for a in search_moves if a != best_action]
+                    if best_value >= WIN_SCORE * 0.9:
+                        break
+                except _SearchTimeout:
+                    break
+        else:
+            # Multi-hypothesis Bayesian fog-of-war + 3-ply survival search
+            hypotheses = self.belief.top_k_opponent_cells(3)
+            if not hypotheses:
+                hypotheses = [(opp_pos, 1.0)]
+            best_action = search_moves[0]
+            best_value = -1e18
+            for my_act in search_moves:
+                if time.perf_counter() >= self._deadline:
+                    break
+                sc = self._eval_fog_move(state, my_player, my_act[1], hypotheses)
+                if contest_pickup and my_act[1] == CENTER_CELL:
+                    sc += 28.0
+                if self.memory._table:
+                    sc += self.memory.get_bias(root_key, my_act) * 0.0001
+                if sc > best_value:
+                    best_value = sc
+                    best_action = my_act
+            completed_depth = 2
 
-            if row_score > best_value:
-                best_value = row_score
-                best_action = my_act
+        if best_bomb_act is not None and best_bomb_score > 45.0 and best_value < 130.0:
+            best_action = best_bomb_act
 
-        # Compare best move against tactical bomb placement
-        if best_bomb_act is not None and best_bomb_score > 40.0 and best_value < 80.0:
-            return best_bomb_act
-
+        self.last_search = SearchMetrics(
+            engine="isolation-id",
+            nodes=self._nodes,
+            completed_depth=completed_depth,
+            iterations=completed_depth,
+            elapsed_seconds=time.perf_counter() - start,
+        )
         return best_action
 
-    def _eval_fog_move(self, state: IsolationArenaState, my_player: int, target: int) -> float:
+    def _search_simultaneous_root(
+        self,
+        state: IsolationArenaState,
+        my_player: int,
+        my_moves: list[Action],
+        opp_moves: list[Action],
+        depth: int,
+        contest_pickup: bool,
+    ) -> tuple[Action, float]:
+        """Evaluate root simultaneous payoff matrix with depth-`depth` lookahead."""
+        best_act = my_moves[0]
+        best_row_score = -1e18
+        root_key = state.state_key()
+
+        for my_act in my_moves:
+            self._check_time()
+            row_vals: list[float] = []
+            worst = 1e18
+            for opp_act in opp_moves:
+                self._check_time()
+                nxt = _simulate_simultaneous_step(state, my_player, my_act, opp_act)
+                self._nodes += 1
+                if nxt._winner is not None or depth <= 1:
+                    val = evaluate_isolation_state(nxt, my_player)
+                else:
+                    val = self._alphabeta_sim(nxt, my_player, depth - 1, -1e18, 1e18)
+                row_vals.append(val)
+                if val < worst:
+                    worst = val
+
+            row_vals.sort()
+            avg = sum(row_vals) / len(row_vals)
+            worst = row_vals[0]
+            # Quantal/Maximin blend: protect against worst-case while rewarding average advantage
+            row_score = 0.65 * worst + 0.35 * avg
+            if contest_pickup and my_act[1] == CENTER_CELL:
+                row_score += 24.0
+            if self.memory._table:
+                row_score += self.memory.get_bias(root_key, my_act) * 0.0001
+
+            if row_score > best_row_score:
+                best_row_score = row_score
+                best_act = my_act
+
+        return best_act, best_row_score
+
+    def _alphabeta_sim(
+        self,
+        state: IsolationArenaState,
+        my_player: int,
+        depth: int,
+        alpha: float,
+        beta: float,
+    ) -> float:
+        """Depth-limited simultaneous minimax with TT & move ordering."""
+        self._nodes += 1
+        if (self._nodes & 63) == 0:
+            self._check_time()
+
+        if state._winner is not None or depth <= 0:
+            return evaluate_isolation_state(state, my_player)
+
+        tt_key = (
+            state.pos_a,
+            state.pos_b,
+            state.trails,
+            state.bomb_owner,
+            state.bomb_pickup_active,
+            state.placed_bomb_cell,
+            state.placed_bomb_blast_turn,
+            my_player,
+        )
+        tt_entry = self._tt.get(tt_key)
+        if tt_entry is not None and tt_entry[0] >= depth:
+            _, flag, val, _ = tt_entry
+            if flag == _EXACT:
+                return val
+            if flag == _LOWER:
+                alpha = max(alpha, val)
+            elif flag == _UPPER:
+                beta = min(beta, val)
+            if alpha >= beta:
+                return val
+
+        my_pos = state.pos_a if my_player == 1 else state.pos_b
+        opp_pos = state.pos_b if my_player == 1 else state.pos_a
+        my_mask = NEIGHBOR_MASKS[my_pos] & ~state._blocked_for(my_player)
+        opp_mask = NEIGHBOR_MASKS[opp_pos] & ~state._blocked_for(-my_player)
+
+        if not my_mask and not opp_mask:
+            return 0.0
+        if not my_mask:
+            return -WIN_SCORE * 0.95
+        if not opp_mask:
+            return WIN_SCORE * 0.95
+
+        # Fast top-K candidate selection ordered by local degree + centrality
+        blocked_base = state.obstacles | state.trails
+        my_cands: list[int] = []
+        m = my_mask
+        while m:
+            lsb = m & -m
+            my_cands.append(lsb.bit_length() - 1)
+            m ^= lsb
+        my_cands.sort(
+            key=lambda c: (NEIGHBOR_MASKS[c] & ~blocked_base).bit_count() * 3 + _CELL_CENTRALITY[c],
+            reverse=True,
+        )
+
+        opp_cands: list[int] = []
+        om = opp_mask
+        while om:
+            lsb = om & -om
+            opp_cands.append(lsb.bit_length() - 1)
+            om ^= lsb
+        opp_cands.sort(
+            key=lambda c: (NEIGHBOR_MASKS[c] & ~blocked_base).bit_count() * 3 + _CELL_CENTRALITY[c],
+            reverse=True,
+        )
+
+        # Cap branching cleanly in deeper plies
+        my_limit = 6 if depth >= 2 else 8
+        opp_limit = 5 if depth >= 2 else 6
+
+        alpha_orig = alpha
+        best_val = -1e18
+        best_move = my_cands[0]
+
+        for mc in my_cands[:my_limit]:
+            worst_opp = 1e18
+            for oc in opp_cands[:opp_limit]:
+                nxt = _simulate_simultaneous_step(state, my_player, ("move", mc), ("move", oc))
+                v = self._alphabeta_sim(nxt, my_player, depth - 1, alpha, beta)
+                if v < worst_opp:
+                    worst_opp = v
+                if worst_opp <= alpha:
+                    break
+            if worst_opp > best_val:
+                best_val = worst_opp
+                best_move = mc
+            if best_val > alpha:
+                alpha = best_val
+            if alpha >= beta:
+                break
+
+        flag = _EXACT
+        if best_val <= alpha_orig:
+            flag = _UPPER
+        elif best_val >= beta:
+            flag = _LOWER
+        self._store_tt(tt_key, depth, flag, best_val, best_move)
+        return best_val
+
+    def _fog_survival_2ply(self, pos: int, passable: int) -> tuple[int, int]:
+        """Fast 2-step self-survival check returning (best_cap_2step, best_deg_2step)."""
+        m1 = NEIGHBOR_MASKS[pos] & passable
+        if not m1:
+            return 0, 0
+        pass2 = passable & ~(1 << pos)
+        best_cap = 0
+        best_deg = 0
+        while m1:
+            lsb = m1 & -m1
+            nxt = lsb.bit_length() - 1
+            m1 ^= lsb
+            d2 = (NEIGHBOR_MASKS[nxt] & pass2).bit_count()
+            if d2 > best_deg:
+                best_deg = d2
+            cap2, _, _ = survival_capacity(nxt, pass2)
+            if cap2 > best_cap:
+                best_cap = cap2
+        return best_cap, best_deg
+
+    def _eval_fog_move(
+        self,
+        state: IsolationArenaState,
+        my_player: int,
+        target: int,
+        hypotheses: list[tuple[int, float]],
+    ) -> float:
+        """Evaluate move `target` under fog-of-war: survival + open-space + gated Voronoi."""
+        self._nodes += 1
         my_pos = state.pos_a if my_player == 1 else state.pos_b
         pb_mask = (1 << state.placed_bomb_cell) if state.placed_bomb_cell >= 0 else 0
         new_trails = state.trails | (1 << my_pos)
         passable = ALL_CELLS_MASK & ~(state.obstacles | new_trails | pb_mask)
-        opp_belief = state.opp_belief_mask & passable
-        if not opp_belief:
-            opp_belief = 1 << (state.pos_b if my_player == 1 else state.pos_a)
 
-        my_vor, opp_vor, my_area, _ = voronoi_territory(
-            1 << target, opp_belief, passable | opp_belief
-        )
         deg1_mask = NEIGHBOR_MASKS[target] & passable
         deg1 = deg1_mask.bit_count()
         if deg1 == 0:
             return -WIN_SCORE * 0.95
 
-        # 2-ply self-area & mobility check to avoid stepping into narrowing dead-end pockets
-        best_next_area = 0
-        best_next_deg = 0
-        passable2 = passable & ~(1 << target)
-        m = deg1_mask
-        while m:
-            lsb = m & -m
-            nxt = lsb.bit_length() - 1
-            m ^= lsb
-            d2 = (NEIGHBOR_MASKS[nxt] & passable2).bit_count()
-            if d2 > best_next_deg:
-                best_next_deg = d2
-            a2 = flood_fill_area(1 << nxt, passable2 | (1 << nxt), max_steps=20)
-            if a2 > best_next_area:
-                best_next_area = a2
+        # 1. Survival capacity & 2-ply continuation safety (prevents self-trapping)
+        cap1, _, raw1 = survival_capacity(target, passable)
+        cap2, deg2 = self._fog_survival_2ply(target, passable)
+
+        # 2. Local open-space density inside target's 5x5 neighborhood
+        local_open = (VIEW_MASKS[target] & passable).bit_count()
+
+        # 3. Point-to-point Voronoi heavily gated when opponent belief is uncertain (>8 cells)
+        belief_uncertain = state.opp_belief_mask.bit_count() > 8
+        vor_score = 0.0
+        for opp_hyp, weight in hypotheses:
+            my_vor, opp_vor, _, _ = voronoi_territory(
+                1 << target, 1 << opp_hyp, passable | (1 << opp_hyp)
+            )
+            vor_score += weight * (my_vor - opp_vor)
+        vor_weight = 1.5 if belief_uncertain else 10.0
+
+        tr, tc = divmod(target, 9)
+        on_edge = tr in (0, 8) or tc in (0, 8)
+        in_corner = tr in (0, 8) and tc in (0, 8)
 
         score = (
-            12.0 * (my_vor - opp_vor)
-            + 5.0 * my_area
-            + 4.0 * best_next_area
-            + 4.5 * deg1
-            + 2.5 * best_next_deg
+            vor_weight * vor_score
+            + 5.5 * cap1
+            + 4.5 * cap2
+            + 5.5 * deg1
+            + 3.0 * deg2
+            + 1.4 * local_open
+            + _CELL_CENTRALITY[target] * (4.0 if belief_uncertain else 2.0)
         )
-        if deg1 == 1:
-            score -= 35.0
-        elif deg1 == 2:
-            score -= 6.0
-        if best_next_deg == 0:
-            score -= 120.0
 
-        # Avoid opponent placed bomb blast zone
+        # Gentle edge/corner discipline in open play
+        if in_corner:
+            score -= 18.0
+        elif on_edge:
+            score -= 6.0
+
+        # Severe penalties for stepping into low-mobility dead ends / pockets
+        if deg1 == 1:
+            score -= 45.0
+        elif deg1 == 2:
+            score -= 12.0
+        if deg2 == 0:
+            score -= 160.0
+        elif deg2 == 1:
+            score -= 40.0
+        if cap1 <= 10:
+            score -= (12 - cap1) * 18.0
+        if raw1 > 0 and cap2 < raw1 * 0.65:
+            score -= (raw1 - cap2) * 8.0
+
+        # Avoid opponent placed bomb blast zone (heavy lethal hazard penalty)
         if state.placed_bomb_cell >= 0 and state.placed_bomb_blast_turn < 0:
             if (state.turn - state.placed_bomb_placed_turn) >= 1 and (
                 BLAST_MASKS[state.placed_bomb_cell] & (1 << target)
             ):
-                score -= 150.0
+                score -= 2500.0
+
         return score
-
-    def _search_2ply(self, state: IsolationArenaState, my_player: int, deadline: float) -> float:
-        """2-to-4 ply minimax lookahead after simultaneous resolution."""
-        if state._winner is not None:
-            return evaluate_isolation_state(state, my_player)
-        if time.perf_counter() >= deadline:
-            return evaluate_isolation_state(state, my_player)
-
-        base_eval = evaluate_isolation_state(state, my_player)
-        if abs(base_eval) >= WIN_SCORE * 0.5:
-            return base_eval
-
-        my_pos = state.pos_a if my_player == 1 else state.pos_b
-        opp_pos = state.pos_b if my_player == 1 else state.pos_a
-        my_next_mask = NEIGHBOR_MASKS[my_pos] & ~state._blocked_for(my_player)
-        if not my_next_mask:
-            return -WIN_SCORE * 0.95
-
-        opp_next_mask = NEIGHBOR_MASKS[opp_pos] & ~state._blocked_for(-my_player)
-        opp_cands: list[int] = []
-        om = opp_next_mask
-        while om and len(opp_cands) < 3:
-            lsb = om & -om
-            opp_cands.append(lsb.bit_length() - 1)
-            om ^= lsb
-        if not opp_cands:
-            return WIN_SCORE * 0.95
-
-        # Order top 4 my_next moves by immediate degree + center
-        my_cands: list[int] = []
-        mm = my_next_mask
-        while mm:
-            lsb = mm & -mm
-            my_cands.append(lsb.bit_length() - 1)
-            mm ^= lsb
-        my_cands.sort(
-            key=lambda c: (NEIGHBOR_MASKS[c] & ~state._blocked_for(my_player)).bit_count(),
-            reverse=True,
-        )
-
-        best_follow = -1e18
-        for mc in my_cands[:4]:
-            if time.perf_counter() >= deadline:
-                break
-            worst_opp = 1e18
-            for oc in opp_cands:
-                nxt = _simulate_simultaneous_step(state, my_player, ("move", mc), ("move", oc))
-                val = evaluate_isolation_state(nxt, my_player)
-                if val < worst_opp:
-                    worst_opp = val
-            if worst_opp > best_follow:
-                best_follow = worst_opp
-
-        return 0.35 * base_eval + 0.65 * best_follow if best_follow > -1e17 else base_eval
