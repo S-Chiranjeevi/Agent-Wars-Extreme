@@ -866,7 +866,7 @@ class IsolationMasterAgent(BaseAgent):
             return actions[0]
 
         budget = min(0.05, max(0.015, time_limit * 0.12)) if time_limit <= 0.5 else max(0.02, time_limit - min(0.15, max(0.05, time_limit * 0.05)))
-        self._deadline = start + budget
+        self._deadline = start + max(0.01, budget - min(0.18, budget * 0.08))
 
         my_player = state.current_player()
         my_pos = state.pos_a if my_player == 1 else state.pos_b
@@ -1305,11 +1305,11 @@ class IsolationMasterAgent(BaseAgent):
 
         if full_matrix or len(must_keep) + len(mobility) <= limit:
             mobility.sort(key=lambda x: x[0], reverse=True)
-            return must_keep + [a for _, a in mobility]
+            return [a for _, a in mobility] + must_keep
 
         mobility.sort(key=lambda x: x[0], reverse=True)
         rem = max(1, limit - len(must_keep))
-        return must_keep + [a for _, a in mobility[:rem]]
+        return [a for _, a in mobility[:rem]] + must_keep
 
     @staticmethod
     def _step_raw(
