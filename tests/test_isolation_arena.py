@@ -63,6 +63,23 @@ def test_large_chamber_capacity_accounts_for_dead_end_leaves() -> None:
     assert capacity == 26
 
 
+def test_capacity_uses_only_the_larger_side_of_a_large_articulation() -> None:
+    # The center is a one-cell cut joining two cyclic 16-cell branches. Once
+    # the player leaves it, the trail blocks return, so the two branches cannot
+    # be combined into one survival route.
+    left = sum(1 << rc_cell(r, c) for r in range(2, 7) for c in range(3))
+    left |= 1 << rc_cell(4, 3)
+    right = sum(1 << rc_cell(r, c) for r in range(2, 7) for c in range(6, 9))
+    right |= 1 << rc_cell(4, 5)
+    chamber = left | right | (1 << rc_cell(4, 4))
+
+    capacity, component, raw_area = survival_capacity(rc_cell(4, 4), chamber)
+
+    assert component == chamber
+    assert raw_area == 33
+    assert capacity == 17
+
+
 def test_fog_survival_2ply_keeps_per_start_capacity_after_a_loop_breaks() -> None:
     # Removing the center of this loop leaves one tree component. The two
     # candidate starts share that component, but the east start reaches the

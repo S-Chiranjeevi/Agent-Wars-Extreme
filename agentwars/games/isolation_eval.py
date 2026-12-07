@@ -281,8 +281,9 @@ def survival_capacity(pos: int, passable_mask: int) -> tuple[int, int, int]:
 
     In a tree-shaped component, a legal non-repeating route from ``pos`` can only
     follow one branch, so its exact capacity is the root's eccentricity plus one.
-    General components retain a cheap leaf penalty as a conservative dead-end
-    adjustment.
+    General components retain a leaf penalty as a conservative dead-end
+    adjustment, and a 1-cut at the current square is reduced to its strongest
+    branch because the player cannot return through its new trail.
     """
     skey = (pos, passable_mask)
     cached = _SURV_CACHE.get(skey)
