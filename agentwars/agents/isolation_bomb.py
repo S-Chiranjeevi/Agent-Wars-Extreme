@@ -141,6 +141,110 @@ def _count_opp_safe_paths(
     return safe_total, multi_total
 
 
+def _has_simple_path(
+    pos: int,
+    steps_left: int,
+    visited: int,
+    passable: int,
+    blast: int,
+    require_mobility: bool,
+) -> bool:
+    """Find a legal no-revisit path ending outside ``blast``.
+
+    A mover leaves a trail on every vacated cell, so revisiting is never legal.
+    The small maximum bomb horizon (five turns) makes this exact DFS cheaper and
+    more faithful than a reachability/BFS approximation.
+    """
+    if steps_left == 0:
+        if blast & (1 << pos):
+            return False
+        if not require_mobility:
+            return True
+        # At the next Start phase the current square is occupied and every
+        # visited square is a trail (apart from blast-cleared trails).
+        future_trails = (visited & ~(1 << pos)) & ~blast
+        future_passable = passable & ~future_trails & ~(1 << pos)
+        return bool(NEIGHBOR_MASKS[pos] & future_passable)
+
+    moves = NEIGHBOR_MASKS[pos] & passable & ~visited
+    # Trying exterior cells first gives tactical callers an early answer.
+    for candidates in (moves & ~blast, moves & blast):
+        remaining = candidates
+        while remaining:
+            bit = remaining & -remaining
+            if _has_simple_path(
+                bit.bit_length() - 1,
+                steps_left - 1,
+                visited | bit,
+                passable,
+                blast,
+                require_mobility,
+            ):
+                return True
+            remaining ^= bit
+    return False
+
+
+def _opponent_is_guaranteed_blast_hit(
+    opp_pos: int,
+    moves_before_blast: int,
+    passable: int,
+    blast: int,
+) -> bool:
+    """True iff *every* legal simple opponent path ends in the blast area."""
+    return not _has_simple_path(
+        opp_pos,
+        moves_before_blast,
+        1 << opp_pos,
+        passable,
+        blast,
+        require_mobility=False,
+    )
+
+
+def counter_bomb_safe_moves(state: IsolationArenaState, my_player: int) -> int:
+    """Return first moves safe against every unknown enemy countdown.
+
+    A placed enemy bomb may detonate as early as ``placed_turn + 2``.  The
+    returned bitmask contains only moves for which an exact simple continuation
+    reaches outside the blast by that earliest blast, with a legal next move
+    after blast-cleared trails are applied.  This is intentionally conservative:
+    safety against the earliest detonation is the only guarantee available when
+    the owner keeps the countdown secret.
+    """
+    cell = state.placed_bomb_cell
+    placed_turn = state.placed_bomb_placed_turn
+    if cell < 0 or placed_turn < 0:
+        return 0
+
+    my_pos = state.pos_a if my_player == 1 else state.pos_b
+    opp_pos = state.pos_b if my_player == 1 else state.pos_a
+    blast = BLAST_MASKS[cell]
+    # State is observed at Start of ``state.turn``.  Both the current turn and
+    # the explosion turn include movement before the blast.
+    moves_left = max(1, placed_turn + 2 - state.turn + 1)
+    moves_left = min(moves_left, 3)  # stale observations need no deep search
+    blocked = state.obstacles | state.trails | (1 << opp_pos) | (1 << cell)
+    passable = ALL_CELLS_MASK & ~blocked
+    first_moves = NEIGHBOR_MASKS[my_pos] & passable
+    safe = 0
+    remaining = first_moves
+    while remaining:
+        bit = remaining & -remaining
+        target = bit.bit_length() - 1
+        if _has_simple_path(
+            target,
+            moves_left - 1,
+            (1 << my_pos) | bit,
+            passable,
+            blast,
+            require_mobility=True,
+        ):
+            safe |= bit
+        remaining ^= bit
+    return safe
+
+
 def evaluate_bomb_placement(
     state: IsolationArenaState,
     player: int,
@@ -157,20 +261,19 @@ def evaluate_bomb_placement(
     passable_now = ALL_CELLS_MASK & ~(state.obstacles | state.trails)
     passable_with_bomb = passable_now & ~(1 << my_pos)
 
-    # 1. Forced trap detection (offensive bombing):
-    # Opponent moves on turn T and T+1..T+countdown -> countdown + 1 total moves before blast.
-    opp_safe_paths, opp_multi_paths = _count_opp_safe_paths(
-        pos=opp_pos,
-        step=0,
-        max_steps=countdown + 1,
-        visited=1 << opp_pos,
-        base_passable=passable_with_bomb,
-        blast=blast,
-        obstacles=state.obstacles,
-        trails=state.trails,
-    )
-    if opp_safe_paths == 0:
+    # 1. Forced trap detection.  The opponent gets a simultaneous move on the
+    # placement turn plus ``countdown`` later moves.  Verify every simple path,
+    # rather than mistaking BFS reachability for a guaranteed escape.
+    if _opponent_is_guaranteed_blast_hit(
+        opp_pos, countdown + 1, passable_with_bomb, blast
+    ):
         return 400_000.0
+
+    opp_safe_paths, opp_multi_paths = _count_opp_safe_paths(
+        pos=opp_pos, step=0, max_steps=countdown + 1,
+        visited=1 << opp_pos, base_passable=passable_with_bomb,
+        blast=blast, obstacles=state.obstacles, trails=state.trails,
+    )
 
     opp_area_before = flood_fill_area(1 << opp_pos, passable_now)
     opp_area_with_bomb = flood_fill_area(1 << opp_pos, passable_with_bomb)

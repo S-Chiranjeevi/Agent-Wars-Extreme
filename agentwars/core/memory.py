@@ -172,6 +172,96 @@ def make_grid_symmetry_fn(
     def canonicalize_many(
         state_key: Hashable, actions: list[Any]
     ) -> tuple[Hashable, list[Any]]:
+        # IsolationArenaState key:
+        # (turn, pos_a, pos_b, trails, bomb_owner, pickup, bomb_cell,
+        #  blast_turn, player).  It is intentionally handled here instead of
+        # importing the game module: ExperienceMemory stays game-independent,
+        # while 9x9 cell-mode books gain the same D4 folding as board games.
+        if (
+            action_mode == "cell"
+            and rows == cols
+            and isinstance(state_key, tuple)
+            and len(state_key) == 9
+            and isinstance(state_key[0], int)
+            and isinstance(state_key[1], int)
+            and isinstance(state_key[2], int)
+            and isinstance(state_key[3], int)
+            and 0 <= state_key[1] < expected_len
+            and 0 <= state_key[2] < expected_len
+            and state_key[4] in (-1, 0, 1)
+            and isinstance(state_key[5], bool)
+            and isinstance(state_key[6], int)
+            and state_key[8] in (-1, 1)
+        ):
+            n = rows
+
+            def map_cell(cell: int, mode: int) -> int:
+                if not 0 <= cell < expected_len:
+                    return cell
+                r, c = divmod(cell, n)
+                if mode == 0:
+                    nr, nc = r, c
+                elif mode == 1:
+                    nr, nc = r, n - 1 - c
+                elif mode == 2:
+                    nr, nc = n - 1 - r, c
+                elif mode == 3:
+                    nr, nc = n - 1 - r, n - 1 - c
+                elif mode == 4:
+                    nr, nc = c, n - 1 - r
+                elif mode == 5:
+                    nr, nc = n - 1 - c, r
+                elif mode == 6:
+                    nr, nc = c, r
+                else:
+                    nr, nc = n - 1 - c, n - 1 - r
+                return nr * n + nc
+
+            def map_mask(mask: int, mode: int) -> int:
+                mapped = 0
+                remaining = mask
+                while remaining:
+                    bit = remaining & -remaining
+                    mapped |= 1 << map_cell(bit.bit_length() - 1, mode)
+                    remaining ^= bit
+                return mapped
+
+            def map_action(action: Any, mode: int) -> Any:
+                if (
+                    isinstance(action, tuple)
+                    and len(action) == 2
+                    and action[0] == "move"
+                    and isinstance(action[1], int)
+                ):
+                    return ("move", map_cell(action[1], mode))
+                return action
+
+            candidates: list[tuple[Hashable, int]] = []
+            for mode in modes:
+                candidates.append((
+                    (
+                        state_key[0],
+                        map_cell(state_key[1], mode),
+                        map_cell(state_key[2], mode),
+                        map_mask(state_key[3], mode),
+                        *state_key[4:6],
+                        map_cell(state_key[6], mode),
+                        state_key[7],
+                        state_key[8],
+                    ),
+                    mode,
+                ))
+            best_key = min(key for key, _ in candidates)
+            best_modes = [mode for key, mode in candidates if key == best_key]
+            canonical_actions = []
+            for action in actions:
+                mapped = [map_action(action, mode) for mode in best_modes]
+                try:
+                    canonical_actions.append(min(mapped))
+                except TypeError:
+                    canonical_actions.append(mapped[0])
+            return best_key, canonical_actions
+
         # Support 9-tuple bitboard keys from LiveGameState:
         # (rows, cols, win_k, plus_bits, minus_bits, player, moves_played, last_move, consecutive_passes)
         if (
@@ -209,7 +299,18 @@ def make_grid_symmetry_fn(
         best_maps = tuple(map_act for t_board, map_act in transforms if t_board == best_board)
         canonical_actions: list[Any] = []
         for action in actions:
-            mapped = [map_act(action) for map_act in best_maps]
+            def _map_action(map_act: Callable[[Any], Any]) -> Any:
+                if (
+                    action_mode == "cell"
+                    and isinstance(action, tuple)
+                    and len(action) == 2
+                    and action[0] == "move"
+                    and isinstance(action[1], int)
+                ):
+                    return ("move", map_act(action[1]))
+                return map_act(action)
+
+            mapped = [_map_action(map_act) for map_act in best_maps]
             try:
                 canonical_actions.append(min(mapped))
             except TypeError:

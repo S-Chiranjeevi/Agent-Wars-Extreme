@@ -20,6 +20,7 @@ from agentwars.games.isolation_arena import (
     rc_cell,
 )
 from agentwars.sdk_adapter import CompetitionRunner
+from agentwars.agents.isolation_bomb import counter_bomb_safe_moves, evaluate_bomb_placement
 
 
 def test_initial_symmetric_setup() -> None:
@@ -31,6 +32,34 @@ def test_initial_symmetric_setup() -> None:
     assert not (st.obstacles & (1 << CENTER_CELL))
     assert 3 <= st.bomb_spawn_turn <= 12
     assert st.winner is None
+
+
+def test_bomb_trap_verifies_all_simple_paths_before_declaring_forced_kill() -> None:
+    # A is able to leave the 3x3 blast in two moves, while B is walled into a
+    # zero-mobility pocket inside it.  This verifies the exact path test rather
+    # than a coarse component/BFS estimate.
+    open_cells = {rc_cell(4, 4), rc_cell(4, 3), rc_cell(5, 2), rc_cell(6, 1), rc_cell(3, 5)}
+    obstacles = sum(1 << cell for cell in range(81) if cell not in open_cells)
+    state = __import__("agentwars.games.isolation_arena", fromlist=["IsolationArenaState"]).IsolationArenaState(
+        turn=8, pos_a=rc_cell(4, 4), pos_b=rc_cell(3, 5), obstacles=obstacles,
+        bomb_owner=1, player=1,
+    )
+    assert evaluate_bomb_placement(state, 1, 2) >= 400_000.0
+
+
+def test_counter_bomb_safe_moves_uses_earliest_unknown_countdown() -> None:
+    from agentwars.games.isolation_arena import IsolationArenaState
+
+    state = IsolationArenaState(
+        turn=11, pos_a=rc_cell(3, 4), pos_b=rc_cell(5, 5),
+        placed_bomb_cell=CENTER_CELL, placed_bomb_owner=-1,
+        placed_bomb_placed_turn=10, placed_bomb_blast_turn=-1, player=1,
+    )
+    safe = counter_bomb_safe_moves(state, 1)
+    # (2,3) is immediately outside the centre blast and has a continuation.
+    assert safe & (1 << rc_cell(2, 3))
+    # The placed-bomb square is never a legal escape move.
+    assert not (safe & (1 << CENTER_CELL))
 
 
 def test_simultaneous_collision_blocks_square_and_destroys_bomb() -> None:

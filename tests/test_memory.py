@@ -57,6 +57,18 @@ def test_live_game_state_symmetry_doubles_learning():
         assert mem.get_bias(s0.state_key(), corner) > 0
 
 
+def test_isolation_key_and_tuple_move_use_d4_canonicalization():
+    mem = ExperienceMemory(board_shape=(9, 9), action_mode="cell")
+    # Canonical state key emitted by IsolationArenaState: A starts at (4,3),
+    # B at (4,5), with a trail on the top-left corner.
+    key_a = (3, 39, 41, 1 << 0, 0, False, -1, -1, 1)
+    # Horizontal mirror of the same state and move.
+    key_b = (3, 41, 39, 1 << 8, 0, False, -1, -1, 1)
+    for _ in range(3):
+        mem.record_game([(key_a, ("move", 30), 1)], winner=1, my_player=1)
+    assert mem.get_bias(key_b, ("move", 32)) > 0
+
+
 def test_prune_memory_keeps_high_value_and_bounds_size():
     mem = ExperienceMemory()
     for i in range(150):
