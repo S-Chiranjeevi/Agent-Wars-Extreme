@@ -1074,9 +1074,21 @@ class IsolationMasterAgent(BaseAgent):
                     break
         else:
             # Multi-hypothesis Bayesian fog-of-war + 3-ply survival search
-            hypotheses = self.belief.top_k_opponent_cells(4)
-            if not hypotheses:
+            pool = self.belief.top_k_opponent_cells(12)
+            if not pool:
                 hypotheses = [(opp_pos, 1.0)]
+            else:
+                hypotheses = list(pool[:2])
+                for cell, w in pool[2:]:
+                    if len(hypotheses) >= 4:
+                        break
+                    if all(chebyshev_dist(cell, c0) >= 2 for c0, _ in hypotheses):
+                        hypotheses.append((cell, w))
+                for cell, w in pool[2:]:
+                    if len(hypotheses) >= 4:
+                        break
+                    if all(cell != c0 for c0, _ in hypotheses):
+                        hypotheses.append((cell, w))
             best_action = search_moves[0]
             best_value = -1e18
             for act in search_moves:
@@ -1398,6 +1410,9 @@ class IsolationMasterAgent(BaseAgent):
         full_matrix: bool,
     ) -> list[Action]:
         """Generate legal actions (moves + bombs) with principled action reduction."""
+        if full_matrix and not bomb_pickup and pb_cell < 0 and chebyshev_dist(pos, other_pos) >= 5:
+            full_matrix = False
+            limit = min(limit, 5)
         pb_mask = (1 << pb_cell) if pb_cell >= 0 else 0
         blocked_base = obstacles | trails | pb_mask
         nmasks = NEIGHBOR_MASKS
