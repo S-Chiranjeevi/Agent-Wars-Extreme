@@ -1276,7 +1276,10 @@ class IsolationMasterAgent(BaseAgent):
 
         bomb_acts: list[Action] = []
         if bomb_owner == player and pb_cell < 0:
-            bomb_acts = [("bomb", 2), ("bomb", 3), ("bomb", 4), ("bomb", 5)]
+            if full_matrix:
+                bomb_acts = [("bomb", 2), ("bomb", 3), ("bomb", 4), ("bomb", 5)]
+            elif chebyshev_dist(pos, other_pos) <= 3 or (nmasks[pos] & ~(blocked_base | (1 << other_pos))).bit_count() <= 2:
+                bomb_acts = [("bomb", 2), ("bomb", 3)]
 
         must_keep: list[Action] = list(bomb_acts)
         mobility: list[tuple[float, Action]] = []
@@ -1478,9 +1481,13 @@ class IsolationMasterAgent(BaseAgent):
         my_limit = 6 if depth >= 2 else 8
         opp_limit = 5 if depth >= 2 else 6
 
+        tt_best = tt_entry[3] if tt_entry is not None else None
         my_actions = self._select_simultaneous_actions(
             my_pos, opp_pos, obstacles, trails, bomb_owner, bomb_pickup, pb_cell, my_player, my_limit, full_matrix
         )
+        if tt_best is not None and tt_best in my_actions:
+            my_actions.remove(tt_best)
+            my_actions.insert(0, tt_best)
         opp_actions = self._select_simultaneous_actions(
             opp_pos, my_pos, obstacles, trails, bomb_owner, bomb_pickup, pb_cell, -my_player, opp_limit, full_matrix
         )
