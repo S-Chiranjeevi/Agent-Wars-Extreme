@@ -501,6 +501,19 @@ class CompetitionRunner:
                     session.agent.reset()
                 except Exception as exc:
                     logger.debug("Agent reset failed for match=%s: %s", resolved, exc)
+            if hasattr(session.agent, "choose_action_from_obs"):
+                try:
+                    warm_obs = IsolationObservation(
+                        turn=1,
+                        my_player=my_player,
+                        my_pos=rc_cell(4, 3) if my_player == 1 else rc_cell(4, 5),
+                        opp_pos=rc_cell(4, 5) if my_player == 1 else rc_cell(4, 3),
+                    )
+                    session.agent.choose_action_from_obs(warm_obs, time_limit=0.005)
+                    if hasattr(session.agent, "reset"):
+                        session.agent.reset()
+                except Exception:
+                    pass
             if resolved == _DEFAULT_MATCH_ID:
                 self.my_player = my_player
         logger.info("Match reset | match_id=%s | my_player=%s", resolved, my_player)
