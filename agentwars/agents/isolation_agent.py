@@ -818,7 +818,7 @@ class IsolationMasterAgent(BaseAgent):
                 contest_pickup = False
 
         if opp_visible:
-            # Simultaneous Iterative Deepening Search
+            # Simultaneous Iterative Deepening Search (all legal moves + bombs)
             opp_moves_mask = NEIGHBOR_MASKS[opp_pos] & ~state._blocked_for(-my_player)
             opp_actions: list[Action] = []
             m = opp_moves_mask
@@ -826,36 +826,39 @@ class IsolationMasterAgent(BaseAgent):
                 lsb = m & -m
                 opp_actions.append(("move", lsb.bit_length() - 1))
                 m ^= lsb
+            if state.bomb_owner == -my_player and state.placed_bomb_cell < 0:
+                for cd in (2, 3, 4, 5):
+                    opp_actions.append(("bomb", cd))
             if not opp_actions:
                 return search_moves[0]
+
+            root_actions = list(search_moves)
+            for ba in bomb_actions:
+                if ba not in root_actions:
+                    root_actions.append(ba)
 
             # Full depth 1..2 in normal play, extend to depth 4 in narrow endgames
             eff_max_depth = (
                 max(self.max_depth, 4)
-                if (len(search_moves) <= 3 or len(opp_actions) <= 3)
+                if (len(root_actions) <= 4 or len(opp_actions) <= 4)
                 else min(self.max_depth, 2)
             )
-            best_action = search_moves[0]
+            best_action = root_actions[0]
             best_value = -1e18
 
             for depth in range(1, eff_max_depth + 1):
                 if time.perf_counter() >= self._deadline:
                     break
-                if depth >= 3 and (time.perf_counter() - start) > 0.55 * budget and len(search_moves) > 4:
+                if depth >= 3 and (time.perf_counter() - start) > 0.55 * budget and len(root_actions) > 4:
                     break
                 try:
                     cur_best, cur_val = self._search_simultaneous_root(
-                        state, my_player, search_moves, opp_actions, depth, contest_pickup
+                        state, my_player, root_actions, opp_actions, depth, contest_pickup
                     )
-                    if depth == 1 or best_value <= -1e17:
-                        best_action = cur_best
-                        best_value = cur_val
-                    else:
-                        # Blend 1-ply immediate certainty with deeper lookahead to avoid horizon distortion
-                        best_action = cur_best
-                        best_value = 0.35 * best_value + 0.65 * cur_val
+                    best_action = cur_best
+                    best_value = cur_val
                     completed_depth = depth
-                    search_moves = [best_action] + [a for a in search_moves if a != best_action]
+                    root_actions = [best_action] + [a for a in root_actions if a != best_action]
                     if best_value >= WIN_SCORE * 0.9:
                         break
                 except _SearchTimeout:
@@ -953,6 +956,7 @@ class IsolationMasterAgent(BaseAgent):
                         nxt.bomb_owner,
                         nxt.bomb_pickup_active,
                         nxt.placed_bomb_cell,
+                        nxt.placed_bomb_owner,
                         nxt.placed_bomb_placed_turn,
                         nxt.placed_bomb_blast_turn,
                         nxt.turn,
@@ -1014,6 +1018,7 @@ class IsolationMasterAgent(BaseAgent):
             state.bomb_owner,
             state.bomb_pickup_active,
             state.placed_bomb_cell,
+            state.placed_bomb_owner,
             state.placed_bomb_placed_turn,
             state.placed_bomb_blast_turn,
             state.turn,
@@ -1024,6 +1029,143 @@ class IsolationMasterAgent(BaseAgent):
             12.0,
         )
 
+    @staticmethod
+    def _select_simultaneous_actions(
+        pos: int,
+        other_pos: int,
+        obstacles: int,
+        trails: int,
+        bomb_owner: int,
+        bomb_pickup: bool,
+        pb_cell: int,
+        player: int,
+        limit: int,
+        full_matrix: bool,
+    ) -> list[Action]:
+        """Generate legal actions (moves + bombs) with principled action reduction."""
+        pb_mask = (1 << pb_cell) if pb_cell >= 0 else 0
+        blocked_base = obstacles | trails | pb_mask
+        nmasks = NEIGHBOR_MASKS
+        move_mask = nmasks[pos] & ~(blocked_base | (1 << other_pos))
+
+        bomb_acts: list[Action] = []
+        if bomb_owner == player and pb_cell < 0:
+            bomb_acts = [("bomb", 2), ("bomb", 3), ("bomb", 4), ("bomb", 5)]
+
+        must_keep: list[Action] = list(bomb_acts)
+        mobility: list[tuple[float, Action]] = []
+        inv_base = ~blocked_base
+        bmask = BLAST_MASKS[pb_cell] if pb_cell >= 0 else 0
+        in_blast = bool(bmask & (1 << pos))
+        my_exits = move_mask.bit_count()
+
+        m = move_mask
+        while m:
+            lsb = m & -m
+            c = lsb.bit_length() - 1
+            m ^= lsb
+            act: Action = ("move", c)
+            is_pickup = bomb_pickup and c == CENTER_CELL
+            crosses_blast = pb_cell >= 0 and (bool(bmask & (1 << c)) != in_blast)
+            traps_other = (nmasks[other_pos] & ~(blocked_base | (1 << pos) | (1 << c))) == 0
+            if is_pickup or crosses_blast or traps_other or my_exits <= 1:
+                must_keep.append(act)
+            else:
+                score = (nmasks[c] & inv_base).bit_count() * 3.0 + _CELL_CENTRALITY[c]
+                mobility.append((score, act))
+
+        if full_matrix or len(must_keep) + len(mobility) <= limit:
+            mobility.sort(key=lambda x: x[0], reverse=True)
+            return must_keep + [a for _, a in mobility]
+
+        mobility.sort(key=lambda x: x[0], reverse=True)
+        rem = max(1, limit - len(must_keep))
+        return must_keep + [a for _, a in mobility[:rem]]
+
+    @staticmethod
+    def _step_raw(
+        pos_a: int,
+        pos_b: int,
+        obstacles: int,
+        trails: int,
+        bomb_owner: int,
+        bomb_pickup: bool,
+        pb_cell: int,
+        pb_owner: int,
+        pb_placed: int,
+        pb_blast: int,
+        turn: int,
+        my_player: int,
+        my_act: Action,
+        opp_act: Action,
+    ) -> tuple[int, int, int, int, bool, int, int, int, int, Optional[int]]:
+        """Compact joint-action transition on bitboard state."""
+        act_a, act_b = (my_act, opp_act) if my_player == 1 else (opp_act, my_act)
+        kind_a, val_a = act_a
+        kind_b, val_b = act_b
+
+        if kind_a == "move" and kind_b == "move" and val_a == val_b:
+            trails |= 1 << val_a
+            if bomb_pickup and val_a == CENTER_CELL:
+                bomb_pickup = False
+        else:
+            if kind_a == "move":
+                trails |= 1 << pos_a
+                pos_a = val_a
+                if bomb_pickup and pos_a == CENTER_CELL:
+                    bomb_pickup = False
+                    bomb_owner = 1
+            if kind_b == "move":
+                trails |= 1 << pos_b
+                pos_b = val_b
+                if bomb_pickup and pos_b == CENTER_CELL:
+                    bomb_pickup = False
+                    bomb_owner = -1
+
+        if kind_a == "bomb":
+            bomb_owner = 0
+            pb_cell = pos_a
+            pb_owner = 1
+            pb_placed = turn
+            pb_blast = turn + val_a
+        if kind_b == "bomb":
+            bomb_owner = 0
+            pb_cell = pos_b
+            pb_owner = -1
+            pb_placed = turn
+            pb_blast = turn + val_b
+
+        winner: Optional[int] = None
+        if pb_cell >= 0 and pb_blast >= 0 and turn == pb_blast:
+            bmask = BLAST_MASKS[pb_cell]
+            trails &= ~bmask
+            a_hit = bool(bmask & (1 << pos_a))
+            b_hit = bool(bmask & (1 << pos_b))
+            pb_cell = -1
+            pb_owner = 0
+            pb_placed = -1
+            pb_blast = -1
+            if a_hit and b_hit:
+                winner = 0
+            elif a_hit:
+                winner = -1
+            elif b_hit:
+                winner = 1
+
+        if winner is None:
+            pb_mask = (1 << pb_cell) if pb_cell >= 0 else 0
+            base = obstacles | trails | pb_mask
+            can_a = (NEIGHBOR_MASKS[pos_a] & ~(base | (1 << pos_b))) != 0
+            can_b = (NEIGHBOR_MASKS[pos_b] & ~(base | (1 << pos_a))) != 0
+            if not can_a and not can_b:
+                winner = 0
+            elif not can_a:
+                winner = -1
+            elif not can_b:
+                winner = 1
+
+        return pos_a, pos_b, trails, bomb_owner, bomb_pickup, pb_cell, pb_owner, pb_placed, pb_blast, winner
+
     def _alphabeta_raw(
         self,
         pos_a: int,
@@ -1033,6 +1175,7 @@ class IsolationMasterAgent(BaseAgent):
         bomb_owner: int,
         bomb_pickup: bool,
         pb_cell: int,
+        pb_owner: int,
         pb_placed: int,
         pb_blast: int,
         turn: int,
@@ -1042,7 +1185,7 @@ class IsolationMasterAgent(BaseAgent):
         beta: float,
         vor_scale: float,
     ) -> float:
-        """Zero-allocation simultaneous minimax with TT & inline move ordering."""
+        """Zero-allocation simultaneous minimax with full-action modeling, TT & principled reduction."""
         self._nodes += 1
         if (self._nodes & 63) == 0:
             self._check_time()
@@ -1064,7 +1207,10 @@ class IsolationMasterAgent(BaseAgent):
                 vor_scale=vor_scale,
             )
 
-        tt_key = (pos_a, pos_b, trails, bomb_owner, bomb_pickup, pb_cell, pb_blast, my_player)
+        tt_key = (
+            pos_a, pos_b, obstacles, trails, bomb_owner, bomb_pickup,
+            pb_cell, pb_owner, pb_placed, pb_blast, turn, my_player,
+        )
         tt_entry = self._tt.get(tt_key)
         if tt_entry is not None and tt_entry[0] >= depth:
             _, flag, val, _ = tt_entry
@@ -1077,95 +1223,47 @@ class IsolationMasterAgent(BaseAgent):
             if alpha >= beta:
                 return val
 
-        pb_mask = (1 << pb_cell) if pb_cell >= 0 else 0
-        blocked_base = obstacles | trails | pb_mask
         my_pos = pos_a if my_player == 1 else pos_b
         opp_pos = pos_b if my_player == 1 else pos_a
 
-        nmasks = NEIGHBOR_MASKS
-        my_mask = nmasks[my_pos] & ~(blocked_base | (1 << opp_pos))
-        opp_mask = nmasks[opp_pos] & ~(blocked_base | (1 << my_pos))
+        pb_mask = (1 << pb_cell) if pb_cell >= 0 else 0
+        blocked_base = obstacles | trails | pb_mask
+        my_move_mask = NEIGHBOR_MASKS[my_pos] & ~(blocked_base | (1 << opp_pos))
+        opp_move_mask = NEIGHBOR_MASKS[opp_pos] & ~(blocked_base | (1 << my_pos))
 
-        if not my_mask and not opp_mask:
+        if not my_move_mask and not opp_move_mask:
             return 0.0
-        if not my_mask:
+        if not my_move_mask:
             return -WIN_SCORE * 0.95
-        if not opp_mask:
+        if not opp_move_mask:
             return WIN_SCORE * 0.95
 
-        # Inline degree + centrality candidate scoring (avoids lambda dispatch)
-        inv_base = ~blocked_base
-        my_scored: list[tuple[float, int]] = []
-        m = my_mask
-        while m:
-            lsb = m & -m
-            c = lsb.bit_length() - 1
-            m ^= lsb
-            my_scored.append(((nmasks[c] & inv_base).bit_count() * 3.0 + _CELL_CENTRALITY[c], c))
-        my_scored.sort(reverse=True)
-
-        opp_scored: list[tuple[float, int]] = []
-        om = opp_mask
-        while om:
-            lsb = om & -om
-            c = lsb.bit_length() - 1
-            om ^= lsb
-            opp_scored.append(((nmasks[c] & inv_base).bit_count() * 3.0 + _CELL_CENTRALITY[c], c))
-        opp_scored.sort(reverse=True)
-
+        full_matrix = depth <= 1 or my_move_mask.bit_count() <= 3 or opp_move_mask.bit_count() <= 3
         my_limit = 6 if depth >= 2 else 8
         opp_limit = 5 if depth >= 2 else 6
 
+        my_actions = self._select_simultaneous_actions(
+            my_pos, opp_pos, obstacles, trails, bomb_owner, bomb_pickup, pb_cell, my_player, my_limit, full_matrix
+        )
+        opp_actions = self._select_simultaneous_actions(
+            opp_pos, my_pos, obstacles, trails, bomb_owner, bomb_pickup, pb_cell, -my_player, opp_limit, full_matrix
+        )
+
         alpha_orig = alpha
         best_val = -1e18
-        best_move = my_scored[0][1]
+        best_move = my_actions[0]
         next_turn = turn + 1
 
-        for _, mc in my_scored[:my_limit]:
+        for my_act in my_actions:
             worst_opp = 1e18
-            for _, oc in opp_scored[:opp_limit]:
-                # Inline simultaneous step
-                n_pos_a = pos_a
-                n_pos_b = pos_b
-                n_trails = trails
-                n_owner = bomb_owner
-                n_pickup = bomb_pickup
-                n_pb_cell = pb_cell
-                n_pb_placed = pb_placed
-                n_pb_blast = pb_blast
-                n_winner: Optional[int] = None
-
-                va, vb = (mc, oc) if my_player == 1 else (oc, mc)
-                if va == vb:
-                    n_trails |= 1 << va
-                    if n_pickup and va == CENTER_CELL:
-                        n_pickup = False
-                else:
-                    n_trails |= (1 << pos_a) | (1 << pos_b)
-                    n_pos_a = va
-                    n_pos_b = vb
-                    if n_pickup:
-                        if n_pos_a == CENTER_CELL:
-                            n_pickup = False
-                            n_owner = 1
-                        elif n_pos_b == CENTER_CELL:
-                            n_pickup = False
-                            n_owner = -1
-
-                if n_pb_cell >= 0 and n_pb_blast >= 0 and turn == n_pb_blast:
-                    bmask = BLAST_MASKS[n_pb_cell]
-                    n_trails &= ~bmask
-                    a_hit = bool(bmask & (1 << n_pos_a))
-                    b_hit = bool(bmask & (1 << n_pos_b))
-                    n_pb_cell = -1
-                    n_pb_placed = -1
-                    n_pb_blast = -1
-                    if a_hit and b_hit:
-                        n_winner = 0
-                    elif a_hit:
-                        n_winner = -1
-                    elif b_hit:
-                        n_winner = 1
+            for opp_act in opp_actions:
+                (
+                    n_pos_a, n_pos_b, n_trails, n_owner, n_pickup,
+                    n_pb_cell, n_pb_owner, n_pb_placed, n_pb_blast, n_winner,
+                ) = self._step_raw(
+                    pos_a, pos_b, obstacles, trails, bomb_owner, bomb_pickup,
+                    pb_cell, pb_owner, pb_placed, pb_blast, turn, my_player, my_act, opp_act,
+                )
 
                 if n_winner is not None:
                     v = WIN_SCORE if n_winner == my_player else (-WIN_SCORE if n_winner == -my_player else 0.0)
@@ -1175,7 +1273,6 @@ class IsolationMasterAgent(BaseAgent):
                     and (n_pb_placed + 2 <= turn <= n_pb_placed + 5)
                     and (BLAST_MASKS[n_pb_cell] & (1 << (n_pos_a if my_player == 1 else n_pos_b)))
                 ):
-                    # Active opponent bomb (cd in 2..5) could detonate right after this turn!
                     v = -250_000.0
                 else:
                     v = self._alphabeta_raw(
@@ -1186,6 +1283,7 @@ class IsolationMasterAgent(BaseAgent):
                         n_owner,
                         n_pickup,
                         n_pb_cell,
+                        n_pb_owner,
                         n_pb_placed,
                         n_pb_blast,
                         next_turn,
@@ -1202,7 +1300,7 @@ class IsolationMasterAgent(BaseAgent):
                     break
             if worst_opp > best_val:
                 best_val = worst_opp
-                best_move = mc
+                best_move = my_act
             if best_val > alpha:
                 alpha = best_val
             if alpha >= beta:

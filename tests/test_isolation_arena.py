@@ -606,3 +606,117 @@ def test_hardcore_16_opponents_roster_legal_and_distinct() -> None:
         bot.reset()
         act = bot.choose_action(obs, legal, rng, time_limit=0.1)
         assert act in legal
+def test_deeper_search_detects_winning_bomb_action():
+    """Deeper-ply simultaneous search must model bomb placements, not only moves."""
+    import time
+    agent = IsolationMasterAgent(max_depth=3)
+    agent._deadline = time.perf_counter() + 5.0
+    # Player A at (2, 2) = cell 20, owns bomb, can escape via 19 -> 18.
+    # Player B at (2, 3) = cell 21 is boxed in by trails at 12, 22, 30 (cannot leave 3x3 blast of 20).
+    # Depth-3 search with bomb models ("bomb", 2) at 20 -> 19 -> 18, blasting B on turn + 2!
+    trails = (1 << 11) | (1 << 29) | (1 << 12) | (1 << 22) | (1 << 30)
+    val_with_bomb = agent._alphabeta_raw(
+        pos_a=20,
+        pos_b=21,
+        obstacles=0,
+        trails=trails,
+        bomb_owner=1,
+        bomb_pickup=False,
+        pb_cell=-1,
+        pb_owner=0,
+        pb_placed=-1,
+        pb_blast=-1,
+        turn=5,
+        my_player=1,
+        depth=3,
+        alpha=-1e18,
+        beta=1e18,
+        vor_scale=12.0,
+    )
+    val_no_bomb = agent._alphabeta_raw(
+        pos_a=20,
+        pos_b=21,
+        obstacles=0,
+        trails=trails,
+        bomb_owner=0,
+        bomb_pickup=False,
+        pb_cell=-1,
+        pb_owner=0,
+        pb_placed=-1,
+        pb_blast=-1,
+        turn=5,
+        my_player=1,
+        depth=3,
+        alpha=-1e18,
+        beta=1e18,
+        vor_scale=12.0,
+    )
+    assert val_with_bomb > val_no_bomb
+
+
+def test_step_raw_all_joint_action_modes():
+    """Verify _step_raw handles move/bomb combinations, pickup collision, and explosions."""
+    from agentwars.games.isolation_arena import CENTER_CELL
+
+    # 1. Move vs Move collision on CENTER_CELL destroys pickup
+    res_col = IsolationMasterAgent._step_raw(
+        pos_a=CENTER_CELL - 1,
+        pos_b=CENTER_CELL + 1,
+        obstacles=0,
+        trails=0,
+        bomb_owner=0,
+        bomb_pickup=True,
+        pb_cell=-1,
+        pb_owner=0,
+        pb_placed=-1,
+        pb_blast=-1,
+        turn=3,
+        my_player=1,
+        my_act=("move", CENTER_CELL),
+        opp_act=("move", CENTER_CELL),
+    )
+    assert res_col[3] == 0  # bomb_owner stays 0
+    assert res_col[4] is False  # bomb_pickup destroyed
+
+    # 2. Bomb vs Move places bomb and moves opponent
+    res_bm = IsolationMasterAgent._step_raw(
+        pos_a=20,
+        pos_b=30,
+        obstacles=0,
+        trails=0,
+        bomb_owner=1,
+        bomb_pickup=False,
+        pb_cell=-1,
+        pb_owner=0,
+        pb_placed=-1,
+        pb_blast=-1,
+        turn=4,
+        my_player=1,
+        my_act=("bomb", 2),
+        opp_act=("move", 31),
+    )
+    assert res_bm[0] == 20
+    assert res_bm[1] == 31
+    assert res_bm[5] == 20  # pb_cell
+    assert res_bm[6] == 1   # pb_owner
+    assert res_bm[8] == 6   # pb_blast = 4 + 2
+
+    # 3. Bomb vs Bomb (synthetic) both stay put and bomb is placed
+    res_bb = IsolationMasterAgent._step_raw(
+        pos_a=20,
+        pos_b=30,
+        obstacles=0,
+        trails=0,
+        bomb_owner=1,
+        bomb_pickup=False,
+        pb_cell=-1,
+        pb_owner=0,
+        pb_placed=-1,
+        pb_blast=-1,
+        turn=4,
+        my_player=1,
+        my_act=("bomb", 2),
+        opp_act=("bomb", 3),
+    )
+    assert res_bb[0] == 20 and res_bb[1] == 30
+    assert res_bb[5] >= 0
