@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import random
+import time
+from pathlib import Path
 
 from agentwars.agents.isolation_agent import IsolationMasterAgent
 from agentwars.games.isolation_arena import (
@@ -15,6 +17,7 @@ from agentwars.games.isolation_arena import (
     parse_isolation_raw_state,
     rc_cell,
 )
+from agentwars.sdk_adapter import CompetitionRunner
 
 
 def test_initial_symmetric_setup() -> None:
@@ -339,3 +342,162 @@ def test_d4_pattern_mistake_learning_blocks_repeated_blunders(tmp_path) -> None:
     )
     chosen = agent.choose_action(st, valid_actions=[rot_blunder, ("move", rc_cell(7, 7))], time_limit=0.2)
     assert chosen != rot_blunder
+
+
+def test_latency_p99_under_3_45s_and_zero_illegal_moves(tmp_path: Path) -> None:
+    from scripts.benchmark_isolation import obs_to_raw_state, voronoi_1ply_bot
+
+    master = IsolationMasterAgent()
+    runner = CompetitionRunner(
+        parser=parse_isolation_raw_state,
+        agent=IsolationMasterAgent(),
+        memory_path=str(tmp_path / "mem.json"),
+        time_limit=3.4,
+        hard_timeout_slack=0.35,
+        match_log_dir=None,
+    )
+    latencies_ms: list[float] = []
+    try:
+        for g in range(6):
+            st = IsolationFullState.new_random(seed=700 + g)
+            rng = random.Random(700 + g)
+            master_player = 1 if g % 2 == 0 else -1
+            use_runner = g >= 4
+            mid = f"ci-lat-{g}"
+            if use_runner:
+                runner.reset_match(my_player=master_player, match_id=mid)
+            else:
+                master.reset()
+
+            for _ in range(120):
+                if st.winner is not None:
+                    break
+                st.begin_turn()
+                obs_m = st.to_observation(master_player)
+                legal_m = st.legal_actions(master_player)
+                t0 = time.perf_counter()
+                if use_runner:
+                    act_m = runner.play(obs_to_raw_state(obs_m), valid_actions=legal_m, match_id=mid)
+                else:
+                    act_m = master.choose_action_from_obs(obs_m, valid_actions=legal_m, time_limit=3.4)
+                latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                assert act_m in legal_m, f"Illegal move {act_m} not in {legal_m}"
+
+                obs_opp = st.to_observation(-master_player)
+                legal_opp = st.legal_actions(-master_player)
+                act_opp = voronoi_1ply_bot(obs_opp, legal_opp, rng)
+                if master_player == 1:
+                    st.step(act_m, act_opp)
+                else:
+                    st.step(act_opp, act_m)
+    finally:
+        runner.close()
+
+    assert latencies_ms
+    latencies_ms.sort()
+    p99_ms = latencies_ms[min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.99))]
+    assert p99_ms < 3450.0, f"p99 latency {p99_ms:.2f}ms exceeded 3450ms"
+    assert latencies_ms[-1] < 3450.0, f"Max latency {latencies_ms[-1]:.2f}ms exceeded 3450ms"
+
+
+def test_malformed_raw_state_payloads_never_crash(tmp_path: Path) -> None:
+    runner = CompetitionRunner(
+        parser=parse_isolation_raw_state,
+        agent=IsolationMasterAgent(),
+        memory_path=str(tmp_path / "malformed.json"),
+        time_limit=0.25,
+        match_log_dir=None,
+    )
+    valid = ["N", "NE", "S"]
+    payloads = [
+        None,
+        "corrupt-payload",
+        12345,
+        {},
+        {"turn": "bad-int", "my_pos": "nope"},
+        {"turn": 3, "my_player": "A", "my_pos": [-9, 99], "opp_pos": [99, -1], "obstacles": "bad"},
+        {"turn": 5, "my_pos": [4, 3], "trails": [None, [1], ["x", "y"]], "bomb": "invalid"},
+        {"t": 2, "pos": [4, 3], "opp": None, "trails": None, "obstacles": None, "placed": "oops"},
+    ]
+    try:
+        runner.reset_match(my_player=1, match_id="malformed-ci")
+        for idx, payload in enumerate(payloads):
+            act = runner.play(payload, valid_actions=valid, match_id=f"malformed-ci-{idx}")
+            assert act in valid, f"Payload {idx} returned invalid action {act}"
+    finally:
+        runner.close()
+
+
+def test_standard_gauntlet_win_rate_at_least_90_percent() -> None:
+    from scripts.benchmark_isolation import random_bot
+
+    master = IsolationMasterAgent()
+    wins = 0
+    games = 20
+    for g in range(games):
+        st = IsolationFullState.new_random(seed=1500 + g)
+        rng = random.Random(2500 + g)
+        master.reset()
+        master_player = 1 if g % 2 == 0 else -1
+        for _ in range(140):
+            if st.winner is not None:
+                break
+            st.begin_turn()
+            obs_m = st.to_observation(master_player)
+            legal_m = st.legal_actions(master_player)
+            act_m = master.choose_action_from_obs(obs_m, valid_actions=legal_m, time_limit=0.15)
+            assert act_m in legal_m
+            obs_opp = st.to_observation(-master_player)
+            act_opp = random_bot(obs_opp, st.legal_actions(-master_player), rng)
+            if master_player == 1:
+                st.step(act_m, act_opp)
+            else:
+                st.step(act_opp, act_m)
+        if st.winner == master_player:
+            wins += 1
+
+    win_rate = wins / games
+    assert win_rate >= 0.90, f"Expected >= 90% win rate on standard gauntlet, got {wins}/{games}"
+
+
+def test_loss_replay_trace_dump_and_roundtrip(tmp_path: Path) -> None:
+    from scripts.replay_losses import dump_isolation_loss_trace, record_turn_entry, replay_loss_file
+
+    st = IsolationFullState.new_random(seed=303)
+    init = IsolationFullState(
+        turn=st.turn,
+        pos_a=st.pos_a,
+        pos_b=st.pos_b,
+        obstacles=st.obstacles,
+        trails=st.trails,
+        bomb_spawn_turn=st.bomb_spawn_turn,
+        bomb_pickup_active=st.bomb_pickup_active,
+        bomb_destroyed=st.bomb_destroyed,
+        bomb_owner=st.bomb_owner,
+    )
+    st.begin_turn()
+    leg_a = st.legal_actions(1)
+    leg_b = st.legal_actions(-1)
+    turns = [
+        record_turn_entry(
+            st_before=st,
+            master_player=1,
+            act_m=leg_a[0],
+            act_opp=leg_b[0],
+            elapsed_ms=2.5,
+        )
+    ]
+    out_path = dump_isolation_loss_trace(
+        archetype="UnitTestTier",
+        seed=303,
+        master_player=1,
+        winner=-1,
+        runner_mode="choose_action_from_obs",
+        initial_state=init,
+        turns=turns,
+        out_dir=tmp_path,
+    )
+    assert out_path.exists()
+    res = replay_loss_file(out_path, time_limit=0.15)
+    assert res["seed"] == 303
+    assert res["critical_turning_point_turn"] == 1
