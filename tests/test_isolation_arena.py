@@ -48,6 +48,21 @@ def test_tree_chamber_capacity_follows_longest_single_branch() -> None:
     assert end_capacity == 5
 
 
+def test_large_chamber_capacity_accounts_for_dead_end_leaves() -> None:
+    # The 5x5 core is cyclic, while the two diagonal fringe cells are leaves
+    # under the game's 8-directional movement. Only one can be the final cell
+    # of a non-repeating route from the core.
+    core = sum(1 << rc_cell(r, c) for r in range(2, 7) for c in range(2, 7))
+    leaves = (1 << rc_cell(1, 1)) | (1 << rc_cell(1, 7))
+    chamber = core | leaves
+
+    capacity, component, raw_area = survival_capacity(rc_cell(4, 4), chamber)
+
+    assert component == chamber
+    assert raw_area == 27
+    assert capacity == 26
+
+
 def test_fog_survival_2ply_keeps_per_start_capacity_after_a_loop_breaks() -> None:
     # Removing the center of this loop leaves one tree component. The two
     # candidate starts share that component, but the east start reaches the

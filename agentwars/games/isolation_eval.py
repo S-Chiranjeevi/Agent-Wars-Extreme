@@ -291,7 +291,7 @@ def survival_capacity(pos: int, passable_mask: int) -> tuple[int, int, int]:
     start_bit = 1 << pos
     comp = flood_fill_component(start_bit, passable_mask | start_bit)
     raw = comp.bit_count()
-    if raw <= 2 or raw > 22:
+    if raw <= 2:
         res = (raw, comp, raw)
         if len(_SURV_CACHE) >= _VOR_CACHE_LIMIT:
             _SURV_CACHE.clear()
