@@ -668,6 +668,14 @@ class IsolationMasterAgent(BaseAgent):
 
     @staticmethod
     def _xor_bits(mask: int, table: tuple[int, ...]) -> int:
+        if mask == 0:
+            return 0
+        rem = mask & (mask - 1)
+        if rem == 0:
+            return table[mask.bit_length() - 1]
+        rem2 = rem & (rem - 1)
+        if rem2 == 0:
+            return table[(mask ^ rem).bit_length() - 1] ^ table[rem.bit_length() - 1]
         value = 0
         while mask:
             bit = mask & -mask
@@ -711,8 +719,18 @@ class IsolationMasterAgent(BaseAgent):
         return key
 
     def _order_actions(self, actions: list[Action], depth: int, player: int) -> None:
+        if len(actions) <= 1:
+            return
         killers = self._killers.get((depth, player), ())
         history = self._history[0 if player == 1 else 1]
+        has_signal = False
+        for a in actions:
+            aid = a[1] if a[0] == "move" else 80 + max(0, min(6, a[1]))
+            if aid in killers or history[aid]:
+                has_signal = True
+                break
+        if not has_signal:
+            return
         actions.sort(key=lambda a: (self._action_id(a) in killers, history[self._action_id(a)]), reverse=True)
 
     def _record_cutoff(self, depth: int, player: int, action: Action) -> None:
@@ -1019,7 +1037,11 @@ class IsolationMasterAgent(BaseAgent):
             if center_exits < 2 or cap2 < 3:
                 contest_pickup = False
 
-        if opp_visible:
+        if len(search_moves) == 1 and best_bomb_act is None and not bomb_actions:
+            best_action = search_moves[0]
+            best_value = 0.0
+            completed_depth = 1
+        elif opp_visible:
             # Simultaneous Iterative Deepening Search (all legal moves + bombs)
             opp_moves_mask = NEIGHBOR_MASKS[opp_pos] & ~state._blocked_for(-my_player)
             opp_actions: list[Action] = []
@@ -1046,22 +1068,12 @@ class IsolationMasterAgent(BaseAgent):
             for depth in range(1, eff_max_depth + 1):
                 if time.perf_counter() >= self._deadline:
                     break
-                if depth >= 4 and (time.perf_counter() - start) > 0.55 * budget and len(root_actions) > 4:
+                if depth >= 3 and (time.perf_counter() - start) > 0.50 * budget and len(root_actions) > 4:
                     break
                 try:
-                    window = max(50.0, abs(best_value) * 0.08) if completed_depth else 1e18
-                    root_a = best_value - window if completed_depth else -1e18
-                    root_b = best_value + window if completed_depth else 1e18
-                    self._aspiration_failed = False
-                    cur_best, cur_val = self._search_simultaneous_root(
-                        state, my_player, root_actions, opp_actions, depth, contest_pickup, root_a, root_b
+                    best_action, best_value = self._search_simultaneous_root(
+                        state, my_player, root_actions, opp_actions, depth, contest_pickup, -1e18, 1e18
                     )
-                    if completed_depth and self._aspiration_failed:
-                        cur_best, cur_val = self._search_simultaneous_root(
-                            state, my_player, root_actions, opp_actions, depth, contest_pickup, -1e18, 1e18
-                        )
-                    best_action = cur_best
-                    best_value = cur_val
                     completed_depth = depth
                     root_actions = [best_action] + [a for a in root_actions if a != best_action]
                     if best_value >= WIN_SCORE * 0.9:
@@ -1083,15 +1095,19 @@ class IsolationMasterAgent(BaseAgent):
                 try:
                     if time.perf_counter() >= self._deadline:
                         break
+                    if depth >= 3 and (time.perf_counter() - start) > 0.45 * budget:
+                        break
                     best_action, best_value = self._search_fog_root(
                         state, my_player, search_moves, hypotheses, depth, contest_pickup
                     )
                     completed_depth = depth
                     search_moves = [best_action] + [a for a in search_moves if a != best_action]
+                    if best_value >= WIN_SCORE * 0.9:
+                        break
                 except _SearchTimeout:
                     break
 
-        if best_bomb_act is not None and best_bomb_score > 45.0 and best_value < 130.0:
+        if best_bomb_act is not None and best_bomb_score > 45.0 and (not opp_visible or best_value < 0.0) and best_value < 130.0:
             best_action = best_bomb_act
 
         # Record exact state (when opponent visible) and D4-canonical 5x5 local pattern
@@ -1194,8 +1210,8 @@ class IsolationMasterAgent(BaseAgent):
                         next_turn,
                         my_player,
                         depth - 1,
-                        alpha,
-                        beta,
+                        -1e18,
+                        1e18,
                         vor_scale,
                         self._zobrist_raw(
                             na, nb, state.obstacles, ntr, nbo, nbp,
@@ -1259,11 +1275,12 @@ class IsolationMasterAgent(BaseAgent):
         ranked = ranked_all[:4] if depth == 1 else (ranked_all[:3] if depth == 2 else ranked_all[:2])
         total_weight = sum(weight for weight, _ in ranked) or 1.0
         opp_limit = 8 if depth <= 1 else 6
+        root_moves = my_moves
         next_turn = state.turn + 1
         my_pos = state.pos_a if my_player == 1 else state.pos_b
-        best_action, best_score = my_moves[0], -1e18
+        best_action, best_score = root_moves[0], -1e18
 
-        for my_action in my_moves:
+        for my_action in root_moves:
             self._check_time()
             weighted, hidden_worst = 0.0, 1e18
             rem_weight = total_weight
@@ -1422,10 +1439,12 @@ class IsolationMasterAgent(BaseAgent):
                 mobility.append((score, act))
 
         if full_matrix or len(tactical_moves) + len(bomb_acts) + len(mobility) <= limit:
-            mobility.sort(key=lambda x: x[0], reverse=True)
+            if len(mobility) > 1:
+                mobility.sort(key=lambda x: x[0], reverse=True)
             return tactical_moves + [a for _, a in mobility] + bomb_acts
 
-        mobility.sort(key=lambda x: x[0], reverse=True)
+        if len(mobility) > 1:
+            mobility.sort(key=lambda x: x[0], reverse=True)
         rem = max(1, limit - len(tactical_moves) - len(bomb_acts))
         return tactical_moves + [a for _, a in mobility[:rem]] + bomb_acts
 
@@ -1535,7 +1554,7 @@ class IsolationMasterAgent(BaseAgent):
     ) -> float:
         """Zero-allocation simultaneous minimax with full-action modeling, TT & principled reduction."""
         self._nodes += 1
-        if (self._nodes & 127) == 0:
+        if (self._nodes & 63) == 0:
             self._check_time()
 
         if zkey is None:
@@ -1647,7 +1666,7 @@ class IsolationMasterAgent(BaseAgent):
                     v = -250_000.0
                 elif is_depth1:
                     self._nodes += 1
-                    if (self._nodes & 127) == 0:
+                    if (self._nodes & 63) == 0:
                         self._check_time()
                     v = evaluate_raw_state(
                         n_pos_a,

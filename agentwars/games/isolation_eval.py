@@ -44,9 +44,10 @@ _PICKUP_W = 6.5
 _BOMB_OWN_W = 22.0
 _CUT_DISCOUNT = 0.6
 
-_VOR_CACHE_LIMIT = 16384
+_VOR_CACHE_LIMIT = 32768
 # Keyed by (min_pos, max_pos, pass_all) -> (vor_min, vor_max, area_min, area_max, connected, deg2_min, deg2_max, cut_min, cut_max)
 _VOR_CACHE: dict[tuple[int, int, int], tuple[int, int, int, int, bool, int, int, float, float]] = {}
+_SURV_CACHE: dict[tuple[int, int], tuple[int, int, int]] = {}
 
 _FAST_EVAL_C = r"""
 #include <stdint.h>
@@ -283,11 +284,19 @@ def survival_capacity(pos: int, passable_mask: int) -> tuple[int, int, int]:
     General components retain a cheap leaf penalty as a conservative dead-end
     adjustment.
     """
+    skey = (pos, passable_mask)
+    cached = _SURV_CACHE.get(skey)
+    if cached is not None:
+        return cached
     start_bit = 1 << pos
     comp = flood_fill_component(start_bit, passable_mask | start_bit)
     raw = comp.bit_count()
     if raw <= 2 or raw > 22:
-        return raw, comp, raw
+        res = (raw, comp, raw)
+        if len(_SURV_CACHE) >= _VOR_CACHE_LIMIT:
+            _SURV_CACHE.clear()
+        _SURV_CACHE[skey] = res
+        return res
 
     leaves = 0
     degree_sum = 0
@@ -325,10 +334,18 @@ def survival_capacity(pos: int, passable_mask: int) -> tuple[int, int, int]:
             distance += 1
             visited |= nxt
             frontier = nxt
-        return distance + 1, comp, raw
+        res = (distance + 1, comp, raw)
+        if len(_SURV_CACHE) >= _VOR_CACHE_LIMIT:
+            _SURV_CACHE.clear()
+        _SURV_CACHE[skey] = res
+        return res
 
     effective = raw - max(0, leaves - 1)
-    return effective, comp, raw
+    res = (effective, comp, raw)
+    if len(_SURV_CACHE) >= _VOR_CACHE_LIMIT:
+        _SURV_CACHE.clear()
+    _SURV_CACHE[skey] = res
+    return res
 
 
 def _voronoi_with_conn(
