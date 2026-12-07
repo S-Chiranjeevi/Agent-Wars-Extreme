@@ -1013,10 +1013,10 @@ class IsolationMasterAgent(BaseAgent):
 
         contest_pickup = should_contest_bomb_pickup(state, my_player)
         if contest_pickup:
-            center_exits = (
-                NEIGHBOR_MASKS[CENTER_CELL] & ~state._blocked_for(my_player) & ~(1 << my_pos)
-            ).bit_count()
-            if center_exits <= 1:
+            passable_after_pickup = ~state._blocked_for(my_player) & ~(1 << my_pos)
+            center_exits = (NEIGHBOR_MASKS[CENTER_CELL] & passable_after_pickup).bit_count()
+            cap2, _, _ = self._fog_survival_2ply(CENTER_CELL, passable_after_pickup)
+            if center_exits < 2 or cap2 < 3:
                 contest_pickup = False
 
         if opp_visible:
@@ -1217,7 +1217,7 @@ class IsolationMasterAgent(BaseAgent):
             avg = row_sum / n_opp
             worst = row_worst
             row_score = worst_w * worst + avg_w * avg
-            if contest_pickup and my_act[1] == CENTER_CELL:
+            if contest_pickup and my_act[1] == CENTER_CELL and worst > -WIN_SCORE * 0.5:
                 row_score += 24.0
             if self.belief.opp_model.mirror_events >= 2 and my_act[0] == "move":
                 mr, mc = divmod(my_act[1], 9)
