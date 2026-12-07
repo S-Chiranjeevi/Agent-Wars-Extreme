@@ -491,6 +491,47 @@ def test_learned_fatal_bomb_mistake_is_filtered_before_tactical_selection(mistak
     assert chosen != bomb_action
 
 
+def test_single_fatal_local_move_pattern_is_filtered_on_revisit() -> None:
+    from agentwars.agents.isolation_agent import canonical_local_pattern
+    from agentwars.core.memory import ExperienceMemory
+    from agentwars.games.isolation_arena import IsolationArenaState
+
+    my_pos = rc_cell(4, 4)
+    opp_pos = rc_cell(4, 6)
+    bad_move = ("move", rc_cell(3, 4))
+    safe_move = ("move", rc_cell(4, 3))
+    memory = ExperienceMemory()
+
+    p_key, p_act = canonical_local_pattern(my_pos, 0, 0, -1, opp_pos, bad_move)
+    memory.record_game([(p_key, p_act, 1)], winner=-1, my_player=1)
+    assert memory.is_known_mistake(p_key, p_act)
+
+    state = IsolationArenaState(
+        turn=13,
+        pos_a=my_pos,
+        pos_b=opp_pos,
+        player=1,
+        my_player=1,
+    )
+    current_key, current_action = canonical_local_pattern(
+        my_pos, state.obstacles, state.trails, state.placed_bomb_cell, opp_pos, bad_move
+    )
+    assert (current_key, current_action) == (p_key, p_act)
+
+    agent = IsolationMasterAgent(memory=memory, max_depth=2)
+    agent._search_simultaneous_root = lambda _state, _player, actions, *_args: (
+        bad_move if bad_move in actions else actions[0],
+        0.0,
+    )
+    chosen = agent.choose_action(
+        state,
+        valid_actions=[bad_move, safe_move],
+        time_limit=0.2,
+    )
+
+    assert chosen == safe_move
+
+
 def test_latency_p99_under_3_45s_and_zero_illegal_moves(tmp_path: Path) -> None:
     from scripts.benchmark_isolation import obs_to_raw_state, voronoi_1ply_bot
 
