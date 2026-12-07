@@ -45,7 +45,8 @@ _BOMB_OWN_W = 22.0
 _CUT_DISCOUNT = 0.6
 
 _VOR_CACHE_LIMIT = 16384
-_VOR_CACHE: dict[tuple[int, int, int], tuple[int, int, int, int, bool]] = {}
+# Keyed by (min_pos, max_pos, pass_all) -> (vor_min, vor_max, area_min, area_max, connected, deg2_min, deg2_max, cut_min, cut_max)
+_VOR_CACHE: dict[tuple[int, int, int], tuple[int, int, int, int, bool, int, int, float, float]] = {}
 
 _FAST_EVAL_C = r"""
 #include <stdint.h>
@@ -314,14 +315,12 @@ def _voronoi_with_conn(
 
     my_front = my_start_mask & passable_mask
     opp_front = opp_start_mask & passable_mask
-    my_vis = my_front
-    opp_vis = opp_front
     my_vor_m = 0
     opp_vor_m = 0
-    unvis_my = passable_mask ^ my_vis
-    unvis_opp = passable_mask ^ opp_vis
-    unvis_both = passable_mask ^ (my_vis | opp_vis)
-    connected = bool(my_vis & opp_vis)
+    unvis_my = passable_mask ^ my_front
+    unvis_opp = passable_mask ^ opp_front
+    unvis_both = passable_mask ^ (my_front | opp_front)
+    connected = bool(my_front & opp_front)
 
     not_c0 = NOT_COL_0
     not_c8 = NOT_COL_8
@@ -337,12 +336,12 @@ def _voronoi_with_conn(
 
         unvis_my ^= my_next
         unvis_opp ^= opp_next
-        my_vis |= my_next
-        opp_vis |= opp_next
-        if not connected and (my_vis & opp_vis):
+        m_add = my_next & unvis_opp
+        o_add = opp_next & unvis_my
+        if not connected and (m_add != my_next or o_add != opp_next):
             connected = True
-        my_vor_m |= my_next ^ (my_next & opp_vis)
-        opp_vor_m |= opp_next ^ (opp_next & my_vis)
+        my_vor_m |= m_add
+        opp_vor_m |= o_add
 
         new_seen = (my_next | opp_next) & unvis_both
         if connected and not new_seen:
@@ -359,10 +358,10 @@ def _voronoi_with_conn(
             if not my_next:
                 break
             unvis_my ^= my_next
-            my_vis |= my_next
-            if not connected and (my_next & opp_vis):
+            m_add = my_next & unvis_opp
+            if not connected and m_add != my_next:
                 connected = True
-            my_vor_m |= my_next ^ (my_next & opp_vis)
+            my_vor_m |= m_add
             new_seen = my_next & unvis_both
             if connected and not new_seen:
                 cnt = (passable_mask ^ unvis_both).bit_count()
@@ -376,10 +375,10 @@ def _voronoi_with_conn(
             if not opp_next:
                 break
             unvis_opp ^= opp_next
-            opp_vis |= opp_next
-            if not connected and (opp_next & my_vis):
+            o_add = opp_next & unvis_my
+            if not connected and o_add != opp_next:
                 connected = True
-            opp_vor_m |= opp_next ^ (opp_next & my_vis)
+            opp_vor_m |= o_add
             new_seen = opp_next & unvis_both
             if connected and not new_seen:
                 cnt = (passable_mask ^ unvis_both).bit_count()
@@ -390,8 +389,8 @@ def _voronoi_with_conn(
     return (
         my_vor_m.bit_count(),
         opp_vor_m.bit_count(),
-        my_vis.bit_count(),
-        opp_vis.bit_count(),
+        (passable_mask ^ unvis_my).bit_count(),
+        (passable_mask ^ unvis_opp).bit_count(),
         connected,
     )
 
@@ -483,25 +482,23 @@ def evaluate_raw_state(
     if opp_deg1 == 0:
         return WIN_SCORE * 0.95
 
-    nc0 = NOT_COL_0
-    nc8 = NOT_COL_8
-    all_m = ALL_CELLS_MASK
-
-    mh = my_deg1_mask | ((my_deg1_mask & nc0) >> 1) | ((my_deg1_mask & nc8) << 1)
-    my_deg2_mask = (mh | (mh >> 9) | ((mh << 9) & all_m)) & pass_no_pos
-    my_deg2 = my_deg2_mask.bit_count()
-
-    oh = opp_deg1_mask | ((opp_deg1_mask & nc0) >> 1) | ((opp_deg1_mask & nc8) << 1)
-    opp_deg2_mask = (oh | (oh >> 9) | ((oh << 9) & all_m)) & pass_no_pos
-    opp_deg2 = opp_deg2_mask.bit_count()
-
     pass_all = passable | my_bit | opp_bit
     if my_pos < opp_pos:
         ckey = (my_pos, opp_pos, pass_all)
         cached = _VOR_CACHE.get(ckey)
         if cached is not None:
-            my_vor, opp_vor, my_area, opp_area, connected = cached
+            my_vor, opp_vor, my_area, opp_area, connected, my_deg2, opp_deg2, my_cut, opp_cut = cached
         else:
+            nc0 = NOT_COL_0
+            nc8 = NOT_COL_8
+            all_m = ALL_CELLS_MASK
+            mh = my_deg1_mask | ((my_deg1_mask & nc0) >> 1) | ((my_deg1_mask & nc8) << 1)
+            my_deg2_mask = (mh | (mh >> 9) | ((mh << 9) & all_m)) & pass_no_pos
+            my_deg2 = my_deg2_mask.bit_count()
+            oh = opp_deg1_mask | ((opp_deg1_mask & nc0) >> 1) | ((opp_deg1_mask & nc8) << 1)
+            opp_deg2_mask = (oh | (oh >> 9) | ((oh << 9) & all_m)) & pass_no_pos
+            opp_deg2 = opp_deg2_mask.bit_count()
+
             if _C_LIB is not None:
                 my_vor, opp_vor, my_area, opp_area, connected = _voronoi_with_conn(my_bit, opp_bit, pass_all)
             else:
@@ -509,15 +506,27 @@ def evaluate_raw_state(
                     my_pos, opp_pos, my_bit, opp_bit,
                     my_deg1_mask, opp_deg1_mask, my_deg2_mask, opp_deg2_mask, pass_all,
                 )
+            my_cut = _cut_branch_discount(my_pos, my_deg1_mask, my_area, pass_no_pos) if (my_deg1 == 2 and my_area >= 12) else 0.0
+            opp_cut = _cut_branch_discount(opp_pos, opp_deg1_mask, opp_area, pass_no_pos) if (opp_deg1 == 2 and opp_area >= 12) else 0.0
             if len(_VOR_CACHE) >= _VOR_CACHE_LIMIT:
                 _VOR_CACHE.clear()
-            _VOR_CACHE[ckey] = (my_vor, opp_vor, my_area, opp_area, connected)
+            _VOR_CACHE[ckey] = (my_vor, opp_vor, my_area, opp_area, connected, my_deg2, opp_deg2, my_cut, opp_cut)
     else:
         ckey = (opp_pos, my_pos, pass_all)
         cached = _VOR_CACHE.get(ckey)
         if cached is not None:
-            opp_vor, my_vor, opp_area, my_area, connected = cached
+            opp_vor, my_vor, opp_area, my_area, connected, opp_deg2, my_deg2, opp_cut, my_cut = cached
         else:
+            nc0 = NOT_COL_0
+            nc8 = NOT_COL_8
+            all_m = ALL_CELLS_MASK
+            mh = my_deg1_mask | ((my_deg1_mask & nc0) >> 1) | ((my_deg1_mask & nc8) << 1)
+            my_deg2_mask = (mh | (mh >> 9) | ((mh << 9) & all_m)) & pass_no_pos
+            my_deg2 = my_deg2_mask.bit_count()
+            oh = opp_deg1_mask | ((opp_deg1_mask & nc0) >> 1) | ((opp_deg1_mask & nc8) << 1)
+            opp_deg2_mask = (oh | (oh >> 9) | ((oh << 9) & all_m)) & pass_no_pos
+            opp_deg2 = opp_deg2_mask.bit_count()
+
             if _C_LIB is not None:
                 opp_vor, my_vor, opp_area, my_area, connected = _voronoi_with_conn(opp_bit, my_bit, pass_all)
             else:
@@ -525,9 +534,11 @@ def evaluate_raw_state(
                     opp_pos, my_pos, opp_bit, my_bit,
                     opp_deg1_mask, my_deg1_mask, opp_deg2_mask, my_deg2_mask, pass_all,
                 )
+            my_cut = _cut_branch_discount(my_pos, my_deg1_mask, my_area, pass_no_pos) if (my_deg1 == 2 and my_area >= 12) else 0.0
+            opp_cut = _cut_branch_discount(opp_pos, opp_deg1_mask, opp_area, pass_no_pos) if (opp_deg1 == 2 and opp_area >= 12) else 0.0
             if len(_VOR_CACHE) >= _VOR_CACHE_LIMIT:
                 _VOR_CACHE.clear()
-            _VOR_CACHE[ckey] = (opp_vor, my_vor, opp_area, my_area, connected)
+            _VOR_CACHE[ckey] = (opp_vor, my_vor, opp_area, my_area, connected, opp_deg2, my_deg2, opp_cut, my_cut)
 
     # Disconnected endgame regime
     if not connected and bomb_owner == 0 and placed_bomb_cell < 0 and not bomb_pickup_active:
@@ -541,12 +552,8 @@ def evaluate_raw_state(
         return score
 
     # Cut-vertex branch discount when degree == 2 on a 1-wide portal
-    eff_my_area = float(my_area)
-    eff_opp_area = float(opp_area)
-    if my_deg1 == 2 and my_area >= 12:
-        eff_my_area -= _cut_branch_discount(my_pos, my_deg1_mask, my_area, pass_no_pos)
-    if opp_deg1 == 2 and opp_area >= 12:
-        eff_opp_area -= _cut_branch_discount(opp_pos, opp_deg1_mask, opp_area, pass_no_pos)
+    eff_my_area = my_area - my_cut
+    eff_opp_area = opp_area - opp_cut
 
     score = (
         vor_scale * (my_vor - opp_vor)
@@ -668,12 +675,12 @@ def _voronoi_with_steps(
             break
         unvis_my ^= my_next
         unvis_opp ^= opp_next
-        my_vis |= my_next
-        opp_vis |= opp_next
-        if not connected and (my_vis & opp_vis):
+        m_add = my_next & unvis_opp
+        o_add = opp_next & unvis_my
+        if not connected and (m_add != my_next or o_add != opp_next):
             connected = True
-        my_vor_m |= my_next ^ (my_next & opp_vis)
-        opp_vor_m |= opp_next ^ (opp_next & my_vis)
+        my_vor_m |= m_add
+        opp_vor_m |= o_add
         new_seen = (my_next | opp_next) & unvis_both
         if connected and not new_seen:
             cnt = (pass_all ^ unvis_both).bit_count()
@@ -689,10 +696,10 @@ def _voronoi_with_steps(
             if not my_next:
                 break
             unvis_my ^= my_next
-            my_vis |= my_next
-            if not connected and (my_next & opp_vis):
+            m_add = my_next & unvis_opp
+            if not connected and m_add != my_next:
                 connected = True
-            my_vor_m |= my_next ^ (my_next & opp_vis)
+            my_vor_m |= m_add
             new_seen = my_next & unvis_both
             if connected and not new_seen:
                 cnt = (pass_all ^ unvis_both).bit_count()
@@ -706,10 +713,10 @@ def _voronoi_with_steps(
             if not opp_next:
                 break
             unvis_opp ^= opp_next
-            opp_vis |= opp_next
-            if not connected and (opp_next & my_vis):
+            o_add = opp_next & unvis_my
+            if not connected and o_add != opp_next:
                 connected = True
-            opp_vor_m |= opp_next ^ (opp_next & my_vis)
+            opp_vor_m |= o_add
             new_seen = opp_next & unvis_both
             if connected and not new_seen:
                 cnt = (pass_all ^ unvis_both).bit_count()
@@ -720,8 +727,8 @@ def _voronoi_with_steps(
     return (
         my_vor_m.bit_count(),
         opp_vor_m.bit_count(),
-        my_vis.bit_count(),
-        opp_vis.bit_count(),
+        (pass_all ^ unvis_my).bit_count(),
+        (pass_all ^ unvis_opp).bit_count(),
         connected,
     )
 
