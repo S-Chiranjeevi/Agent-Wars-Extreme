@@ -1029,11 +1029,45 @@ class IsolationMasterAgent(BaseAgent):
             if center_exits < 2 or cap2 < 3:
                 contest_pickup = False
 
+        solved_chamber = False
         if len(search_moves) == 1 and best_bomb_act is None and not bomb_actions:
             best_action = search_moves[0]
             best_value = 0.0
             completed_depth = 1
-        elif opp_visible:
+            solved_chamber = True
+        elif (
+            state.bomb_owner == 0
+            and state.placed_bomb_cell < 0
+            and not state.bomb_pickup_active
+            and not self.belief.opp_has_bomb
+        ):
+            opp_mask = (1 << opp_pos) if opp_visible else state.opp_belief_mask
+            pass_both = (ALL_CELLS_MASK & ~(state.obstacles | state.trails)) | (1 << my_pos) | opp_mask
+            my_comp = flood_fill_component(1 << my_pos, pass_both)
+            if (my_comp & opp_mask) == 0 and 1 < my_comp.bit_count() <= 16:
+                sub_comp = my_comp & ~(1 << my_pos)
+                best_len = 0
+                best_c_act = search_moves[0]
+                all_exact = True
+                try:
+                    for act in search_moves:
+                        act_comp = flood_fill_component(1 << act[1], sub_comp)
+                        c_len = self._solve_chamber_exact(act[1], act_comp)
+                        if c_len <= 0:
+                            all_exact = False
+                            break
+                        if c_len > best_len:
+                            best_len = c_len
+                            best_c_act = act
+                    if all_exact and best_len > 0:
+                        best_action = best_c_act
+                        best_value = float(best_len)
+                        completed_depth = best_len
+                        solved_chamber = True
+                except _SearchTimeout:
+                    pass
+
+        if not solved_chamber and opp_visible:
             # Simultaneous Iterative Deepening Search (all legal moves + bombs)
             opp_moves_mask = NEIGHBOR_MASKS[opp_pos] & ~state._blocked_for(-my_player)
             opp_actions: list[Action] = []
@@ -1072,7 +1106,7 @@ class IsolationMasterAgent(BaseAgent):
                         break
                 except _SearchTimeout:
                     break
-        else:
+        elif not solved_chamber:
             # Multi-hypothesis Bayesian fog-of-war + 3-ply survival search
             pool = self.belief.top_k_opponent_cells(12)
             if not pool:

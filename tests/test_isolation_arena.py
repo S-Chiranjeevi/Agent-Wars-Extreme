@@ -915,3 +915,29 @@ def test_fog_eval_preserves_centrality_on_open_board_with_small_belief() -> None
     center_score = agent._eval_fog_move(st, 1, rc_cell(4, 4), hyps)
     edge_score = agent._eval_fog_move(st, 1, rc_cell(2, 2), hyps)
     assert center_score > edge_score
+
+
+def test_root_disconnected_chamber_exact_solver() -> None:
+    """Root exact solver picks the longest Hamiltonian path in small disconnected chambers."""
+    from agentwars.games.isolation_arena import ALL_CELLS_MASK, IsolationArenaState
+
+    agent = IsolationMasterAgent()
+    keep = {rc_cell(0, 0), rc_cell(0, 1), rc_cell(1, 1), rc_cell(2, 1), rc_cell(2, 2), rc_cell(8, 8)}
+    obstacles = ALL_CELLS_MASK
+    for c in keep:
+        obstacles &= ~(1 << c)
+    st = IsolationArenaState(
+        turn=12,
+        pos_a=rc_cell(0, 1),
+        pos_b=rc_cell(8, 8),
+        obstacles=obstacles,
+        player=1,
+        my_player=1,
+    )
+    chosen = agent.choose_action(
+        st,
+        valid_actions=[("move", rc_cell(0, 0)), ("move", rc_cell(1, 1))],
+        time_limit=0.25,
+    )
+    assert chosen == ("move", rc_cell(0, 0))
+    assert agent.last_search.completed_depth == 4
