@@ -48,6 +48,34 @@ def test_tree_chamber_capacity_follows_longest_single_branch() -> None:
     assert end_capacity == 5
 
 
+def test_fog_survival_2ply_keeps_per_start_capacity_after_a_loop_breaks() -> None:
+    # Removing the center of this loop leaves one tree component. The two
+    # candidate starts share that component, but the east start reaches the
+    # distant branch and has one more safe turn than the west start.
+    from agentwars.agents.isolation_agent import IsolationMasterAgent
+    from agentwars.games.isolation_eval import survival_capacity
+
+    pos = rc_cell(4, 4)
+    cells = (
+        rc_cell(5, 2), rc_cell(4, 3), rc_cell(4, 5),
+        rc_cell(3, 2), rc_cell(2, 1), rc_cell(1, 2),
+        rc_cell(1, 3), rc_cell(1, 4), rc_cell(1, 5),
+        rc_cell(1, 6), rc_cell(2, 7), rc_cell(3, 6),
+    )
+    passable = sum(1 << cell for cell in cells)
+    agent = IsolationMasterAgent()
+
+    actual = agent._fog_survival_2ply(pos, passable)
+    pass2 = passable & ~(1 << pos)
+    expected_cap = max(
+        survival_capacity(cell, pass2)[0]
+        for cell in (rc_cell(4, 3), rc_cell(4, 5))
+    )
+
+    assert expected_cap == 12
+    assert actual == (expected_cap, 2, 0)
+
+
 def test_bomb_trap_verifies_all_simple_paths_before_declaring_forced_kill() -> None:
     # A is able to leave the 3x3 blast in two moves, while B is walled into a
     # zero-mobility pocket inside it.  This verifies the exact path test rather
@@ -564,7 +592,9 @@ def test_standard_gauntlet_win_rate_at_least_90_percent() -> None:
             st.begin_turn()
             obs_m = st.to_observation(master_player)
             legal_m = st.legal_actions(master_player)
-            act_m = master.choose_action_from_obs(obs_m, valid_actions=legal_m, time_limit=0.15)
+            # This is a strength check, not the separate latency test below;
+            # give search enough budget to avoid CI scheduling noise.
+            act_m = master.choose_action_from_obs(obs_m, valid_actions=legal_m, time_limit=0.25)
             assert act_m in legal_m
             obs_opp = st.to_observation(-master_player)
             act_opp = random_bot(obs_opp, st.legal_actions(-master_player), rng)
