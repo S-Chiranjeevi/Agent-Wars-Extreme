@@ -309,7 +309,24 @@ class BeliefTracker:
             self.remembered_trails &= ~(1 << CENTER_CELL)
             self.trail_probability[CENTER_CELL] = 0.0
 
-        # 2. Merge currently visible 5x5 trails
+        # 2. Merge currently visible 5x5 trails + sound single-bit departure deduction
+        if (
+            obs.turn > 1
+            and self.opp_belief_mask != 0
+            and self.opp_belief_mask.bit_count() == 1
+            and self.opp_model.prev_my_pos is not None
+            and obs.my_pos != self.opp_model.prev_my_pos
+            and not (
+                obs.placed_bomb_cell is not None
+                and obs.placed_bomb_placed_turn == obs.turn - 1
+                and obs.my_bomb_countdown is None
+            )
+        ):
+            prev_c = self.opp_belief_mask.bit_length() - 1
+            if obs.opp_pos != prev_c and not (obs.bomb_pickup_pos == CENTER_CELL and prev_c == CENTER_CELL):
+                self.remembered_trails |= 1 << prev_c
+                self.trail_probability[prev_c] = 1.0
+
         self.remembered_trails = (self.remembered_trails & ~obs.visible_mask) | obs.visible_trails
         cleared_vis = obs.visible_mask & ~obs.visible_trails
         m = cleared_vis
@@ -1767,7 +1784,7 @@ class IsolationMasterAgent(BaseAgent):
             + 5.5 * deg1
             + 3.0 * deg2
             + 1.4 * local_open
-            + _CELL_CENTRALITY[target] * (4.2 if belief_uncertain else 2.0)
+            + _CELL_CENTRALITY[target] * (4.2 if (belief_uncertain or cap1 >= 24) else 2.0)
         )
 
         # Strong edge/corner discipline when plenty of interior space exists

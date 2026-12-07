@@ -779,3 +779,68 @@ def test_step_raw_all_joint_action_modes():
     )
     assert res_bb[0] == 20 and res_bb[1] == 30
     assert res_bb[5] >= 0
+
+
+def test_belief_tracker_single_bit_departure_and_collision_safety() -> None:
+    """F-3: Single-bit belief marks vacated square as trail only when we moved (no collision)."""
+    from agentwars.agents.isolation_agent import BeliefTracker
+    from agentwars.games.isolation_arena import IsolationObservation
+
+    bt = BeliefTracker()
+    obs1 = IsolationObservation(
+        turn=1,
+        my_player=1,
+        my_pos=rc_cell(4, 3),
+        opp_pos=rc_cell(4, 5),
+        opp_start_pos=rc_cell(4, 5),
+        obstacles=0,
+        visible_trails=0,
+        visible_mask=(1 << rc_cell(4, 3)) | (1 << rc_cell(4, 5)),
+        bomb_pickup_pos=None,
+        bomb_owner=0,
+        placed_bomb_cell=None,
+        placed_bomb_placed_turn=None,
+        my_bomb_countdown=None,
+        i_have_bomb=False,
+    )
+    bt.update(obs1)
+    assert bt.opp_belief_mask == (1 << rc_cell(4, 5))
+
+    # Turn 2: we moved to (3, 2) and opp disappeared into fog -> (4, 5) must be marked as trail
+    obs2 = IsolationObservation(
+        turn=2,
+        my_player=1,
+        my_pos=rc_cell(3, 2),
+        opp_pos=None,
+        opp_start_pos=rc_cell(4, 5),
+        obstacles=0,
+        visible_trails=(1 << rc_cell(4, 3)),
+        visible_mask=(1 << rc_cell(3, 2)) | (1 << rc_cell(4, 3)),
+        bomb_pickup_pos=None,
+        bomb_owner=0,
+        placed_bomb_cell=None,
+        placed_bomb_placed_turn=None,
+        my_bomb_countdown=None,
+        i_have_bomb=False,
+    )
+    _, trails = bt.update(obs2)
+    assert (trails & (1 << rc_cell(4, 5))) != 0
+
+
+def test_fog_eval_preserves_centrality_on_open_board_with_small_belief() -> None:
+    """J-2: On an open board (cap1 >= 24) with small belief, central moves outscore edge moves."""
+    from agentwars.games.isolation_arena import IsolationArenaState
+
+    agent = IsolationMasterAgent()
+    st = IsolationArenaState(
+        turn=3,
+        pos_a=rc_cell(3, 3),
+        pos_b=rc_cell(6, 6),
+        trails=(1 << rc_cell(4, 3)) | (1 << rc_cell(5, 5)),
+        player=1,
+        my_player=1,
+    )
+    hyps = [(rc_cell(6, 6), 1.0)]
+    center_score = agent._eval_fog_move(st, 1, rc_cell(4, 4), hyps)
+    edge_score = agent._eval_fog_move(st, 1, rc_cell(2, 2), hyps)
+    assert center_score > edge_score
