@@ -135,6 +135,19 @@ def setup_match(
     my_player = 1 if start.you == "A" else -1
     opp_start_cell = start.opp_start[0] * COLS + start.opp_start[1]
     obstacles_mask = _coords_to_mask(start.obstacles)
+    try:
+        warm_obs = IsolationObservation(
+            turn=1,
+            my_player=my_player,
+            my_pos=start.pos[0] * COLS + start.pos[1],
+            opp_pos=opp_start_cell,
+            obstacles=obstacles_mask,
+            opp_start_pos=opp_start_cell,
+        )
+        agent.choose_action_from_obs(warm_obs, time_limit=0.005)
+        agent.reset()
+    except Exception:
+        pass
 
     return {
         "match_id": start.match_id,
@@ -157,23 +170,13 @@ def on_turn(
     """Called each turn. Return `move(direction)` or `place_bomb(countdown)`."""
     legal_dirs = _filtered_legal_dirs(state)
     if not legal_dirs:
-        return move("N")
+        if state.has_bomb and state.placed is None:
+            return place_bomb(2)
+        all_legal = state.board.legal_moves()
+        return move(all_legal[0]) if all_legal else move("N")
 
     my_r, my_c = state.pos
     my_pos = my_r * COLS + my_c
-
-    if len(legal_dirs) == 1 and not state.has_bomb:
-        # Instant forced return, while keeping BeliefTracker updated if needed
-        chosen_dir = legal_dirs[0]
-        agent: Optional[IsolationMasterAgent] = match_state.get("agent")
-        if agent is not None:
-            obs = _build_obs(state, match_state)
-            agent.belief.update(obs)
-        return move(chosen_dir)
-
-    agent = match_state["agent"]
-    obs = _build_obs(state, match_state)
-
     dir_to_cell: dict[Direction, int] = {}
     cell_to_dir: dict[int, Direction] = {}
     valid_actions: list[InternalAction] = []
@@ -184,13 +187,19 @@ def on_turn(
         cell_to_dir[target] = d
         valid_actions.append(("move", target))
 
-    if state.has_bomb and state.placed is None:
-        for cd in BOMB_COUNTDOWNS:
-            valid_actions.append(("bomb", cd))
-
-    budget = _compute_turn_budget(state, int(match_state.get("turn_timeout_ms", 3000)))
-
     try:
+        agent: IsolationMasterAgent = match_state["agent"]
+        obs = _build_obs(state, match_state)
+        if len(legal_dirs) == 1 and not state.has_bomb:
+            # Instant forced return, while keeping BeliefTracker updated
+            agent.belief.update(obs)
+            return move(legal_dirs[0])
+
+        if state.has_bomb and state.placed is None:
+            for cd in BOMB_COUNTDOWNS:
+                valid_actions.append(("bomb", cd))
+
+        budget = _compute_turn_budget(state, int(match_state.get("turn_timeout_ms", 3000)))
         chosen = agent.choose_action_from_obs(
             obs, valid_actions=valid_actions, time_limit=budget
         )
@@ -209,13 +218,18 @@ def on_turn(
     except Exception:
         pass
 
-    # Safe high-mobility fallback
-    passable = ALL_CELLS_MASK & ~(obs.obstacles | obs.visible_trails)
-    best_dir = max(
-        legal_dirs,
-        key=lambda d: (NEIGHBOR_MASKS[dir_to_cell[d]] & passable).bit_count(),
-    )
-    return move(best_dir)
+    # Safe high-mobility fallback guaranteed legal
+    try:
+        obstacles_mask = int(match_state.get("obstacles_mask", 0))
+        visible_trails = _coords_to_mask(state.trails)
+        passable = ALL_CELLS_MASK & ~(obstacles_mask | visible_trails)
+        best_dir = max(
+            legal_dirs,
+            key=lambda d: (NEIGHBOR_MASKS[dir_to_cell[d]] & passable).bit_count(),
+        )
+        return move(best_dir)
+    except Exception:
+        return move(legal_dirs[0])
 
 
 def _build_obs(state: TurnState, match_state: dict[str, Any]) -> IsolationObservation:
@@ -226,7 +240,19 @@ def _build_obs(state: TurnState, match_state: dict[str, Any]) -> IsolationObserv
     # Update obstacle mask if server ever passes dynamic obstacles after blasts
     raw_obstacles = state.raw.get("obstacles") if isinstance(state.raw, dict) else None
     if isinstance(raw_obstacles, list):
-        obstacles_mask = _coords_to_mask((int(p[0]), int(p[1])) for p in raw_obstacles)
+        parsed_coords: list[tuple[int, int]] = []
+        for p in raw_obstacles:
+            try:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    parsed_coords.append((int(p[0]), int(p[1])))
+                elif isinstance(p, dict):
+                    r = p.get("row", p.get("r", p.get("y")))
+                    c = p.get("col", p.get("c", p.get("x")))
+                    if r is not None and c is not None:
+                        parsed_coords.append((int(r), int(c)))
+            except (TypeError, ValueError):
+                continue
+        obstacles_mask = _coords_to_mask(parsed_coords)
         match_state["obstacles_mask"] = obstacles_mask
     else:
         obstacles_mask = int(match_state["obstacles_mask"])

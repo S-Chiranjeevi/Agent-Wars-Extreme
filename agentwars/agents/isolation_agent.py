@@ -635,16 +635,6 @@ class IsolationMasterAgent(BaseAgent):
             self.memory.record_game(combined, winner=winner, my_player=my_player)
         self._match_history.clear()
 
-    def _is_proven_local_mistake(self, key: Hashable, action: Any) -> bool:
-        """Require >=2 pure-loss games before hard-banning an abstract 5x5 local pattern."""
-        bucket = self.memory._table.get(repr(key))
-        if not bucket:
-            return False
-        st = bucket.get(str(action)) or bucket.get(repr(action))
-        if st is None:
-            return False
-        return st.wins == 0 and st.draws == 0 and st.losses >= 2 and st.penalty >= 30.0
-
     def _learned_pattern_bias(self, key: Hashable, action: Any) -> float:
         """Return caution signal for proven (>=2 loss) D4 local patterns without noisy 1-loss over-banning."""
         bucket = self.memory._table.get(repr(key))
@@ -857,6 +847,8 @@ class IsolationMasterAgent(BaseAgent):
             rep_opp = obs.opp_pos
         else:
             rep_opp = self.belief.most_likely_opp_pos(fallback=obs.opp_start_pos)
+        if not (0 <= rep_opp < 81) or rep_opp == obs.my_pos:
+            rep_opp = 0 if obs.my_pos != 0 else 80
 
         pos_a = obs.my_pos if obs.my_player == 1 else rep_opp
         pos_b = obs.my_pos if obs.my_player == -1 else rep_opp
@@ -1022,7 +1014,7 @@ class IsolationMasterAgent(BaseAgent):
                     opp_vis_for_pat,
                     a,
                 )
-                if not self._is_proven_local_mistake(p_key, p_act):
+                if not self.memory.is_known_mistake(p_key, p_act):
                     non_mistake.append(a)
             if non_mistake:
                 safe_moves = non_mistake
@@ -1031,7 +1023,7 @@ class IsolationMasterAgent(BaseAgent):
 
         contest_pickup = should_contest_bomb_pickup(state, my_player)
         if contest_pickup:
-            passable_after_pickup = ~state._blocked_for(my_player) & ~(1 << my_pos)
+            passable_after_pickup = ALL_CELLS_MASK & ~state._blocked_for(my_player) & ~(1 << my_pos)
             center_exits = (NEIGHBOR_MASKS[CENTER_CELL] & passable_after_pickup).bit_count()
             cap2, _, _ = self._fog_survival_2ply(CENTER_CELL, passable_after_pickup)
             if center_exits < 2 or cap2 < 3:
@@ -1109,6 +1101,8 @@ class IsolationMasterAgent(BaseAgent):
 
         if best_bomb_act is not None and best_bomb_score > 45.0 and (not opp_visible or best_value < 0.0) and best_value < 130.0:
             best_action = best_bomb_act
+        if best_action not in actions:
+            best_action = actions[0]
 
         # Record exact state (when opponent visible) and D4-canonical 5x5 local pattern
         p_key, p_act = canonical_local_pattern(
