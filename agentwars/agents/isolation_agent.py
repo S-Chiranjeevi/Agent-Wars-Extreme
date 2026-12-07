@@ -1189,6 +1189,8 @@ class IsolationMasterAgent(BaseAgent):
         alpha_bound, beta_bound = alpha, beta
         root_key = state.state_key()
         worst_w, vor_scale = self.belief.opp_model.profile()
+        if worst_w >= 0.72 and chebyshev_dist(state.pos_a, state.pos_b) <= 2:
+            worst_w = 0.85
         avg_w = 1.0 - worst_w
 
         for my_act in my_moves:
@@ -1396,7 +1398,8 @@ class IsolationMasterAgent(BaseAgent):
                         break
             if aborted:
                 continue
-            score = hidden_worst * 0.65 + (weighted / total_weight) * 0.35
+            w_worst = 0.75 if (state.opp_belief_mask.bit_count() <= 8 and self.belief.opp_model.profile()[0] >= 0.72) else 0.65
+            score = hidden_worst * w_worst + (weighted / total_weight) * (1.0 - w_worst)
             if contest_pickup and my_action[1] == CENTER_CELL:
                 score += 24.0
             if score > best_score:
