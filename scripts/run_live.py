@@ -23,7 +23,9 @@ if str(REPO_ROOT) not in sys.path:
 from agentwars.core.hybrid import HybridPortfolioAgent
 from agentwars.core.baselines import GreedyHeuristicAgent
 from agentwars.core.memory import ExperienceMemory
+from agentwars.agents.isolation_agent import IsolationMasterAgent
 from agentwars.games.connect_k import ConnectKState
+from agentwars.games.isolation_arena import parse_isolation_raw_state
 from agentwars.games.live_game import LiveGameState
 from agentwars.sdk_adapter import CompetitionRunner
 
@@ -133,6 +135,24 @@ def build_runner(
         name="LiveHybridChampion", max_depth=12, memory=runner.memory
     )
     return runner
+
+
+def build_isolation_runner(
+    time_limit: float = 3.4,
+    memory_path: Optional[str] = None,
+    match_log_dir: Optional[str | Path] = None,
+) -> CompetitionRunner:
+    """Construct the competition runner for AgentWars 2026 Isolation Arena."""
+    mem_file = memory_path or str(REPO_ROOT / "data" / "live_memory.json")
+    log_dir = match_log_dir if match_log_dir is not None else (REPO_ROOT / "data" / "match_logs")
+    agent = IsolationMasterAgent(name="IsolationMaster")
+    return CompetitionRunner(
+        parser=parse_isolation_raw_state,
+        agent=agent,
+        memory_path=mem_file,
+        time_limit=time_limit,
+        match_log_dir=log_dir,
+    )
 
 
 def run_dry_run(time_limit: float = 0.25) -> Any:
