@@ -87,8 +87,14 @@ def configure_logging(log_file: Optional[Path] = None) -> logging.Logger:
 def get_required_config() -> tuple[str, str, float]:
     """Read token, server URL, and turn time budget from environment."""
     load_env_file()
-    token = os.environ.get("AGENTWARS_API_TOKEN", "").strip()
-    server_url = os.environ.get("AGENTWARS_SERVER_URL", "").strip()
+    token = (
+        os.environ.get("AGENTWARS_API_TOKEN", "").strip()
+        or os.environ.get("TEAM_TOKEN", "").strip()
+    )
+    server_url = (
+        os.environ.get("AGENTWARS_SERVER_URL", "").strip()
+        or os.environ.get("SERVER_URL", "").strip()
+    )
     try:
         time_limit = float(os.environ.get("AGENTWARS_TIME_LIMIT", "3.4"))
     except ValueError as exc:
@@ -96,7 +102,7 @@ def get_required_config() -> tuple[str, str, float]:
 
     if not token or token == "your_team_api_token_here":
         raise RuntimeError(
-            "AGENTWARS_API_TOKEN is not set. Put it in a gitignored `.env` file "
+            "AGENTWARS_API_TOKEN / TEAM_TOKEN is not set. Put it in a gitignored `.env` file "
             "or export it in your shell."
         )
     if not math.isfinite(time_limit) or not 0.05 <= time_limit <= 4.5:
@@ -489,13 +495,37 @@ def run_live(game: str = "isolation") -> None:
                     backoff = min(15.0, backoff * 2.0)
             return
 
+        if server_url.startswith(("ws://", "wss://")) and game == "isolation":
+            import play as official_play
+            from client import AgentConfig, run_agent
+
+            mode_raw = os.environ.get("MODE", "tournament").strip().lower()
+            mode = "practice" if mode_raw == "practice" else "tournament"
+            viewer_port = int(os.environ.get("VIEWER_PORT", "3000"))
+            cfg = AgentConfig(
+                server_url=server_url,
+                mode=mode,  # type: ignore[arg-type]
+                team_name=os.environ.get("TEAM_NAME", "AgentWarsExtreme"),
+                team_token=token,
+                viewer_port=viewer_port,
+            )
+            log.info("Launching official AgentWars-py WebSocket client | mode=%s", mode)
+            run_agent(
+                official_play.setup_match,
+                official_play.on_turn,
+                official_play.on_match_end,
+                official_play.tournament_state,
+                config=cfg,
+            )
+            return
+
         if server_url.startswith(("http://", "https://")):
             _run_http_polling_loop(runner, token=token, server_url=server_url, log=log)
             return
 
         raise NotImplementedError(
-            "Official AgentWars SDK package not installed and AGENTWARS_SERVER_URL is not an HTTP(S) URL. "
-            "Set AGENTWARS_SERVER_URL in `.env` or test locally with `--dry-run`, `--mock-server`, or `--isolation-mock`."
+            "Official AgentWars WebSocket server URL not configured. Set SERVER_URL=ws://... in `.env`, "
+            "run `python play.py`, or test locally with `--dry-run`, `--mock-server`, or `--isolation-mock`."
         )
     finally:
         runner.close()

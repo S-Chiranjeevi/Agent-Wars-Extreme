@@ -39,6 +39,7 @@ DIRS_8: tuple[tuple[int, int], ...] = (
 
 DIR_NAMES: tuple[str, ...] = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
 DIR_NAME_TO_DELTA: dict[str, tuple[int, int]] = dict(zip(DIR_NAMES, DIRS_8))
+DELTA_TO_DIR_NAME: dict[tuple[int, int], str] = dict(zip(DIRS_8, DIR_NAMES))
 
 BOMB_COUNTDOWNS: tuple[int, ...] = (2, 3, 4, 5)
 
@@ -758,12 +759,17 @@ def parse_isolation_raw_state(raw_state: Any) -> IsolationArenaState:
                     mask |= 1 << c
         return mask
 
-    turn = int(raw_state.get("turn", raw_state.get("round", 1)))
+    turn = int(raw_state.get("turn", raw_state.get("t", raw_state.get("round", 1))))
     my_player_raw = raw_state.get("my_player", raw_state.get("player", raw_state.get("you", 1)))
     my_player = 1 if my_player_raw in (1, "1", "A", "a", "P1", "p1") else -1
 
-    my_pos = _to_cell(raw_state.get("my_pos", raw_state.get("self_pos", raw_state.get("position"))))
-    opp_pos = _to_cell(raw_state.get("opp_pos", raw_state.get("opponent_pos")))
+    my_pos = _to_cell(
+        raw_state.get("my_pos", raw_state.get("pos", raw_state.get("self_pos", raw_state.get("position"))))
+    )
+    opp_pos = _to_cell(
+        raw_state.get("opp_pos", raw_state.get("opp", raw_state.get("opponent_pos")))
+    )
+    opp_start = _to_cell(raw_state.get("opp_start_pos", raw_state.get("oppStart")))
 
     obstacles = _to_mask(raw_state.get("obstacles", raw_state.get("fixed_obstacles", [])))
     trails = _to_mask(raw_state.get("trails", raw_state.get("blocked", [])))
@@ -787,26 +793,35 @@ def parse_isolation_raw_state(raw_state: Any) -> IsolationArenaState:
     if my_pos is None:
         my_pos = rc_cell(4, 3) if my_player == 1 else rc_cell(4, 5)
     if opp_pos is None:
-        opp_pos = rc_cell(4, 5) if my_player == 1 else rc_cell(4, 3)
+        opp_pos = opp_start if opp_start is not None else (rc_cell(4, 5) if my_player == 1 else rc_cell(4, 3))
 
     pos_a = my_pos if my_player == 1 else opp_pos
     pos_b = my_pos if my_player == -1 else opp_pos
 
+    placed_obj = raw_state.get("placed")
     bomb_info = raw_state.get("bomb", {})
-    if isinstance(bomb_info, dict):
-        pickup_active = bool(bomb_info.get("pickup_active", bomb_info.get("on_board", False)))
+    if isinstance(placed_obj, dict):
+        pickup_active = bool(raw_state.get("pickup", raw_state.get("bomb_pickup_active", False)))
+        bomb_owner_raw = raw_state.get("bomb_owner", 0)
+        pb_cell = _to_cell(placed_obj.get("pos", placed_obj.get("placed_at")))
+        pb_turn = placed_obj.get("pt", placed_obj.get("placed_turn", -1))
+        pb_cd = placed_obj.get("cd", placed_obj.get("countdown"))
+    elif isinstance(bomb_info, dict) and bomb_info:
+        pickup_active = bool(
+            bomb_info.get("pickup_active", bomb_info.get("on_board", raw_state.get("pickup", False)))
+        )
         bomb_owner_raw = bomb_info.get("owner", raw_state.get("bomb_owner", 0))
         pb_cell = _to_cell(bomb_info.get("placed_at", bomb_info.get("placed_cell")))
         pb_turn = bomb_info.get("placed_turn", -1)
         pb_cd = bomb_info.get("countdown")
     else:
-        pickup_active = bool(raw_state.get("bomb_pickup_active", False))
+        pickup_active = bool(raw_state.get("pickup", raw_state.get("bomb_pickup_active", False)))
         bomb_owner_raw = raw_state.get("bomb_owner", 0)
         pb_cell = _to_cell(raw_state.get("placed_bomb_cell"))
         pb_turn = raw_state.get("placed_bomb_placed_turn", -1)
         pb_cd = raw_state.get("my_bomb_countdown")
 
-    if raw_state.get("i_have_bomb") or raw_state.get("has_bomb"):
+    if raw_state.get("i_have_bomb") or raw_state.get("has_bomb") or raw_state.get("hasBomb"):
         bomb_owner = my_player
     elif bomb_owner_raw in (1, "A", "P1"):
         bomb_owner = 1

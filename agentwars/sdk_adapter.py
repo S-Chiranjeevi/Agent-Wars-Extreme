@@ -227,7 +227,17 @@ def _is_isolation_payload(raw_state: Any, state: Optional[GameState] = None) -> 
     if isinstance(raw_state, dict):
         return any(
             k in raw_state
-            for k in ("my_pos", "self_pos", "obstacles", "fixed_obstacles", "trails", "bomb_pickup_pos")
+            for k in (
+                "my_pos",
+                "self_pos",
+                "obstacles",
+                "fixed_obstacles",
+                "trails",
+                "bomb_pickup_pos",
+                "oppStart",
+                "hasBomb",
+                "pickup",
+            )
         )
     return False
 
@@ -269,7 +279,9 @@ def _build_isolation_obs_from_raw(
     raw_opp_visible: Optional[int] = None
     opp_start_pos = session.opp_start_pos
     if isinstance(raw_state, dict):
-        raw_opp_visible = _extract_raw_cell(raw_state.get("opp_pos", raw_state.get("opponent_pos")))
+        raw_opp_visible = _extract_raw_cell(
+            raw_state.get("opp_pos", raw_state.get("opp", raw_state.get("opponent_pos")))
+        )
         if raw_opp_visible is None:
             grid = raw_state.get("board", raw_state.get("grid", raw_state.get("view")))
             if isinstance(grid, list) and len(grid) == ROWS:
@@ -282,7 +294,7 @@ def _build_isolation_obs_from_raw(
                                 raw_opp_visible = r * COLS + c
                                 break
         if opp_start_pos is None:
-            explicit_start = _extract_raw_cell(raw_state.get("opp_start_pos"))
+            explicit_start = _extract_raw_cell(raw_state.get("opp_start_pos", raw_state.get("oppStart")))
             if explicit_start is not None:
                 opp_start_pos = explicit_start
             elif state.turn <= 1 and raw_opp_visible is not None:
@@ -347,7 +359,9 @@ def _select_safe_fallback(
         pb = (1 << raw_state.placed_bomb_cell) if raw_state.placed_bomb_cell is not None else 0
         blocked = raw_state.obstacles | raw_state.visible_trails | pb
     elif isinstance(raw_state, dict):
-        pos = _extract_raw_cell(raw_state.get("my_pos", raw_state.get("self_pos", raw_state.get("position"))))
+        pos = _extract_raw_cell(
+            raw_state.get("my_pos", raw_state.get("pos", raw_state.get("self_pos", raw_state.get("position"))))
+        )
         if pos is not None:
             my_pos = pos
 

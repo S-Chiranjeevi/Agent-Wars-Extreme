@@ -366,7 +366,7 @@ class IsolationMasterAgent(BaseAgent):
         time_limit: float = 3.4,
     ) -> Action:
         """Choose the best action directly from a fog-of-war IsolationObservation."""
-        if obs.turn <= 1:
+        if self.belief.turn > obs.turn or (self.belief.turn == 0 and obs.turn <= 1):
             self.belief.reset()
         opp_belief_mask, known_trails = self.belief.update(obs)
 

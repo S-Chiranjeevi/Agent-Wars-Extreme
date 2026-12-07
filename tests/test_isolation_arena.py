@@ -182,3 +182,115 @@ def test_isolation_master_beats_random_under_fog_of_war() -> None:
             draws += 1
 
     assert wins >= 10, f"Expected >= 10/12 wins vs random, got {wins}W {draws}D"
+
+
+def test_agentwars_py_wire_schema_parsing() -> None:
+    raw = {
+        "op": "turn",
+        "matchId": "m-123",
+        "you": "B",
+        "t": 8,
+        "pos": [4, 5],
+        "opp": None,
+        "oppStart": [4, 3],
+        "obstacles": [[1, 1], [1, 7]],
+        "trails": [[4, 6]],
+        "pickup": False,
+        "hasBomb": True,
+        "placed": {"pos": [4, 4], "pt": 6, "cd": 3},
+    }
+    st = parse_isolation_raw_state(raw)
+    assert st.turn == 8
+    assert st.current_player() == -1
+    assert st.pos_b == rc_cell(4, 5)
+    assert st.pos_a == rc_cell(4, 3)
+    assert st.bomb_owner == -1
+    assert st.placed_bomb_cell == rc_cell(4, 4)
+    assert st.placed_bomb_placed_turn == 6
+    assert st.placed_bomb_blast_turn == 9
+
+
+def test_play_py_official_client_lifecycle() -> None:
+    from client import BoardState, EndInfo, PlacedBomb, StartInfo, TurnState
+    import play
+
+    t_state = {"matches": 0, "wins": 0, "draws": 0, "losses": 0}
+    start = StartInfo(
+        match_id="match-official-1",
+        resume_token="res-1",
+        you="A",
+        size=9,
+        pos=(4, 3),
+        opp_start=(4, 5),
+        obstacles=[(1, 1), (1, 7)],
+        turn_timeout_ms=3000,
+        max_strikes=3,
+    )
+    m_state = play.setup_match(start, t_state)
+    board = BoardState.from_start(
+        size=start.size,
+        you=start.you,
+        pos=start.pos,
+        opp_start=start.opp_start,
+        obstacles=start.obstacles,
+    )
+
+    # Turn 0 -> Turn 1 belief continuity + placed bomb tile exclusion check
+    placed = PlacedBomb(pos=(4, 4), pt=0, cd=None)
+    board.update_from_turn(
+        t=0,
+        pos=(4, 3),
+        opp=(4, 5),
+        trails=[],
+        pickup=False,
+        has_bomb=False,
+        placed=placed,
+        strikes=0,
+    )
+    turn0 = TurnState(
+        t=0,
+        pos=(4, 3),
+        opp=(4, 5),
+        trails=[],
+        pickup=False,
+        has_bomb=False,
+        placed=placed,
+        strikes=0,
+        deadline_ms=2500,
+        board=board,
+    )
+    act0 = play.on_turn(turn0, m_state, t_state)
+    wire0 = act0.to_wire(0)
+    assert wire0["op"] == "act"
+    # Must NEVER step onto placed bomb tile (4,4) (which would be dir="E")
+    assert wire0.get("move") != "E"
+
+    board.update_from_turn(
+        t=1,
+        pos=(3, 3),
+        opp=None,
+        trails=[(4, 3)],
+        pickup=True,
+        has_bomb=False,
+        placed=None,
+        strikes=0,
+    )
+    turn1 = TurnState(
+        t=1,
+        pos=(3, 3),
+        opp=None,
+        trails=[(4, 3)],
+        pickup=True,
+        has_bomb=False,
+        placed=None,
+        strikes=0,
+        deadline_ms=2500,
+        board=board,
+    )
+    act1 = play.on_turn(turn1, m_state, t_state)
+    assert act1.to_wire(1)["op"] == "act"
+
+    end = EndInfo(winner="A", reason="opponent_trapped", t=15, you="A")
+    play.on_match_end(end, m_state, t_state)
+    assert t_state["matches"] == 1
+    assert t_state["wins"] == 1
