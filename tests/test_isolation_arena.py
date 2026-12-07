@@ -418,6 +418,51 @@ def test_d4_pattern_mistake_learning_blocks_repeated_blunders(tmp_path) -> None:
     assert chosen != rot_blunder
 
 
+@pytest.mark.parametrize("mistake_kind", ["exact", "local-pattern"])
+def test_learned_fatal_bomb_mistake_is_filtered_before_tactical_selection(mistake_kind: str) -> None:
+    from agentwars.agents.isolation_agent import canonical_local_pattern
+    from agentwars.core.memory import ExperienceMemory
+    from agentwars.games.isolation_arena import IsolationArenaState
+
+    my_pos = rc_cell(4, 4)
+    opp_pos = rc_cell(4, 6)
+    state = IsolationArenaState(
+        turn=13,
+        pos_a=my_pos,
+        pos_b=opp_pos,
+        bomb_owner=1,
+        player=1,
+        my_player=1,
+    )
+    memory = ExperienceMemory()
+    bomb_action = ("bomb", 3)
+
+    if mistake_kind == "exact":
+        # One terminal loss gives this exact action a high enough penalty to
+        # classify it as a known mistake.
+        memory.record_game([(state.state_key(), bomb_action, 1)], winner=-1, my_player=1)
+    else:
+        # Model a bomb choice immediately before the final forced move. Its
+        # penalty is above the known-mistake threshold, and the pattern is
+        # shared even though the exact state has since advanced a turn.
+        p_key, p_act = canonical_local_pattern(
+            my_pos, state.obstacles, state.trails, state.placed_bomb_cell, opp_pos, bomb_action
+        )
+        history = [(('prior', i), ("move", i), 1) for i in range(9)]
+        history.extend([(p_key, p_act, 1), (("final",), ("move", 0), 1)])
+        memory.record_game(history, winner=-1, my_player=1)
+        assert memory.is_known_mistake(p_key, p_act)
+
+    agent = IsolationMasterAgent(memory=memory)
+    chosen = agent.choose_action(
+        state,
+        valid_actions=[bomb_action, ("move", rc_cell(3, 4))],
+        time_limit=0.2,
+    )
+
+    assert chosen != bomb_action
+
+
 def test_latency_p99_under_3_45s_and_zero_illegal_moves(tmp_path: Path) -> None:
     from scripts.benchmark_isolation import obs_to_raw_state, voronoi_1ply_bot
 
