@@ -890,10 +890,37 @@ class IsolationMasterAgent(BaseAgent):
         my_pos = state.pos_a if my_player == 1 else state.pos_b
         opp_pos = state.pos_b if my_player == 1 else state.pos_a
         opp_visible = (VIEW_MASKS[my_pos] & (1 << opp_pos)) != 0 or state.turn == 1
+        root_key = state.state_key()
+        opp_vis_for_pat = opp_pos if opp_visible else None
 
         # 1. Tactical bomb check (forced 3x3 trap or survival wall-break)
         bomb_actions = [a for a in actions if a[0] == "bomb"]
         move_actions = [a for a in actions if a[0] == "move"]
+
+        # Bombs must go through the same learned-mistake checks as moves. In
+        # particular, filtering only search moves is not enough: the tactical
+        # fast path and the simultaneous root search can otherwise reintroduce
+        # a bomb that memory has already identified as a blunder.
+        if bomb_actions and self.memory._table:
+            safe_bombs: list[Action] = []
+            for action in bomb_actions:
+                known_mistake = opp_visible and self.memory.is_known_mistake(root_key, action)
+                if not known_mistake:
+                    p_key, p_act = canonical_local_pattern(
+                        my_pos,
+                        state.obstacles,
+                        state.trails,
+                        state.placed_bomb_cell,
+                        opp_vis_for_pat,
+                        action,
+                    )
+                    known_mistake = self.memory.is_known_mistake(p_key, p_act)
+                if not known_mistake:
+                    safe_bombs.append(action)
+            # Keep a legal fallback only when every available action is a
+            # learned-bad bomb; otherwise omit those bombs from search.
+            if safe_bombs or move_actions:
+                bomb_actions = safe_bombs
 
         best_bomb_act: Optional[Action] = None
         best_bomb_score = -1e18
@@ -917,7 +944,6 @@ class IsolationMasterAgent(BaseAgent):
             return best_bomb_act if best_bomb_act is not None else actions[0]
 
         # 2. Avoid active own/opponent bomb blasts AND known ExperienceMemory mistakes
-        root_key = state.state_key()
         safe_moves = list(move_actions)
         if state.placed_bomb_cell >= 0:
             blast_mask = BLAST_MASKS[state.placed_bomb_cell]
@@ -948,7 +974,6 @@ class IsolationMasterAgent(BaseAgent):
                     if outside_blast:
                         safe_moves = outside_blast
 
-        opp_vis_for_pat = opp_pos if opp_visible else None
         if self.memory._table:
             non_mistake: list[Action] = []
             for a in safe_moves:
@@ -1710,10 +1735,23 @@ class IsolationMasterAgent(BaseAgent):
         # 3. Point-to-point Voronoi heavily gated when opponent belief is uncertain (>8 cells)
         belief_uncertain = state.opp_belief_mask.bit_count() > 8
         vor_score = 0.0
-        for opp_hyp, weight in hypotheses:
-            my_vor, opp_vor, _, _ = voronoi_territory(
-                1 << target, 1 << opp_hyp, passable | (1 << opp_hyp)
-            )
+        vor_hyps = hypotheses[:2] if belief_uncertain else hypotheses
+        for opp_hyp, weight in vor_hyps:
+            p_all = passable | (1 << opp_hyp)
+            if target < opp_hyp:
+                ck = (target, opp_hyp, p_all)
+                c = _VOR_CACHE.get(ck)
+                if c is not None:
+                    my_vor, opp_vor = c[0], c[1]
+                else:
+                    my_vor, opp_vor, _, _ = voronoi_territory(1 << target, 1 << opp_hyp, p_all)
+            else:
+                ck = (opp_hyp, target, p_all)
+                c = _VOR_CACHE.get(ck)
+                if c is not None:
+                    opp_vor, my_vor = c[0], c[1]
+                else:
+                    my_vor, opp_vor, _, _ = voronoi_territory(1 << target, 1 << opp_hyp, p_all)
             vor_score += weight * (my_vor - opp_vor)
         vor_weight = 1.5 if belief_uncertain else 10.0
 

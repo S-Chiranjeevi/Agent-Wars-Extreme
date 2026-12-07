@@ -293,6 +293,7 @@ def _run_isolation_competition(
             game_moves = 0
 
             while st.winner is None and turns < 160:
+                st.begin_turn()
                 obs_m = st.to_observation(mp)
                 legal_m = st.legal_actions(mp)
                 t0 = time.perf_counter()
