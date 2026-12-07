@@ -1709,6 +1709,8 @@ class IsolationMasterAgent(BaseAgent):
         best_cap = 0
         best_deg = 0
         good_branches = 0
+        comp_a = 0
+        cap_a = 0
         while m1:
             lsb = m1 & -m1
             nxt = lsb.bit_length() - 1
@@ -1718,7 +1720,13 @@ class IsolationMasterAgent(BaseAgent):
                 best_deg = d2
             if d2 >= 3:
                 good_branches += 1
-            cap2, _, _ = survival_capacity(nxt, pass2)
+            if comp_a & lsb:
+                cap2 = cap_a
+            else:
+                cap2, comp2, _ = survival_capacity(nxt, pass2)
+                if comp_a == 0 or cap2 >= cap_a:
+                    comp_a = comp2
+                    cap_a = cap2
             if cap2 > best_cap:
                 best_cap = cap2
         return best_cap, best_deg, good_branches
