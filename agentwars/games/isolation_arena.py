@@ -102,25 +102,38 @@ for _r in range(ROWS):
             NOT_COL_8 |= _bit
 
 
+# Precomputed 81x81 O(1) Chebyshev & Manhattan distance lookup tables
+_CHEB_TABLE: tuple[int, ...] = tuple(
+    max(abs(a // COLS - b // COLS), abs(a % COLS - b % COLS))
+    for a in range(N_CELLS)
+    for b in range(N_CELLS)
+)
+_MANH_TABLE: tuple[int, ...] = tuple(
+    abs(a // COLS - b // COLS) + abs(a % COLS - b % COLS)
+    for a in range(N_CELLS)
+    for b in range(N_CELLS)
+)
+
+
 def bitboard_dilate(mask: int) -> int:
     """Expand a 9x9 bitboard by 1 step in all 8 directions in O(1) bit ops."""
     if not mask:
         return 0
-    left = (mask & NOT_COL_0) >> 1
-    right = (mask & NOT_COL_8) << 1
-    horiz = mask | left | right
-    up = horiz >> COLS
-    down = (horiz << COLS) & ALL_CELLS_MASK
-    return (horiz | up | down) & ALL_CELLS_MASK
+    horiz = mask | ((mask & NOT_COL_0) >> 1) | ((mask & NOT_COL_8) << 1)
+    return (horiz | (horiz >> COLS) | ((horiz << COLS) & ALL_CELLS_MASK)) & ALL_CELLS_MASK
 
 
 def chebyshev_dist(a: int, b: int) -> int:
+    if 0 <= a < N_CELLS and 0 <= b < N_CELLS:
+        return _CHEB_TABLE[a * N_CELLS + b]
     ar, ac = divmod(a, COLS)
     br, bc = divmod(b, COLS)
     return max(abs(ar - br), abs(ac - bc))
 
 
 def manhattan_dist(a: int, b: int) -> int:
+    if 0 <= a < N_CELLS and 0 <= b < N_CELLS:
+        return _MANH_TABLE[a * N_CELLS + b]
     ar, ac = divmod(a, COLS)
     br, bc = divmod(b, COLS)
     return abs(ar - br) + abs(ac - bc)

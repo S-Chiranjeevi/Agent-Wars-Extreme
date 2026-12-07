@@ -28,6 +28,7 @@ from agentwars.games.isolation_eval import (
     _CELL_CENTRALITY,
     WIN_SCORE,
     evaluate_isolation_state,
+    evaluate_raw_state,
     survival_capacity,
     voronoi_territory,
 )
@@ -42,10 +43,53 @@ class _SearchTimeout(Exception):
     """Internal exception raised when iterative deepening exhausts its deadline."""
 
 
-class BeliefTracker:
-    """Bayesian + bitboard belief tracker under 5x5 fog of war and global bomb deductions."""
+class IsolationOpponentModel:
+    """Online behavioral & instinct tracker (inspired by Hindsight & ECC)."""
 
     def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.prev_opp_pos: Optional[int] = None
+        self.prev_turn: int = -1
+        self.observations: int = 0
+        self.approach_events: int = 0
+        self.bomb_rushes: int = 0
+
+    def observe(self, obs: IsolationObservation, prev_pickup_active: bool) -> None:
+        if obs.opp_pos is not None:
+            if (
+                self.prev_opp_pos is not None
+                and self.prev_turn == obs.turn - 1
+                and obs.opp_pos != self.prev_opp_pos
+            ):
+                self.observations += 1
+                if chebyshev_dist(obs.opp_pos, obs.my_pos) < chebyshev_dist(self.prev_opp_pos, obs.my_pos):
+                    self.approach_events += 1
+                if prev_pickup_active and chebyshev_dist(obs.opp_pos, CENTER_CELL) < chebyshev_dist(self.prev_opp_pos, CENTER_CELL):
+                    self.bomb_rushes += 1
+            self.prev_opp_pos = obs.opp_pos
+            self.prev_turn = obs.turn
+        else:
+            self.prev_opp_pos = None
+
+    def profile(self) -> tuple[float, float]:
+        """Return adaptive (worst_weight, vor_scale) tuned to observed opponent style."""
+        if self.observations < 3:
+            return 0.65, 12.0
+        agg = self.approach_events / self.observations
+        if agg >= 0.55:
+            return 0.68, 13.0
+        if agg <= 0.25:
+            return 0.55, 12.0
+        return 0.65, 12.0
+
+
+class BeliefTracker:
+    """Bayesian + Swarm-Weighted bitboard belief tracker under 5x5 fog of war."""
+
+    def __init__(self) -> None:
+        self.opp_model = IsolationOpponentModel()
         self.reset()
 
     def reset(self) -> None:
@@ -58,6 +102,7 @@ class BeliefTracker:
         self.opp_has_bomb: bool = False
         self.prev_pickup_active: bool = False
         self.last_placed_bomb_cell: Optional[int] = None
+        self.opp_model.reset()
 
     def _normalize_probs(self, mask: int) -> None:
         total = 0.0
@@ -168,8 +213,9 @@ class BeliefTracker:
                 self.opp_probs = [0.0] * 81
                 self._normalize_probs(self.opp_belief_mask)
             else:
-                # Propagate Bayesian probability mass across 8-neighbors
+                # Propagate Swarm-weighted probability mass across 8-neighbors
                 new_probs = [0.0] * 81
+                pickup_active = obs.bomb_pickup_pos == CENTER_CELL
                 m = self.opp_belief_mask
                 while m:
                     lsb = m & -m
@@ -179,15 +225,24 @@ class BeliefTracker:
                     if p_u <= 0.0:
                         continue
                     neigh = NEIGHBOR_MASKS[u] & passable
-                    cnt = neigh.bit_count()
-                    if cnt > 0:
-                        share = p_u / cnt
+                    if neigh:
+                        weights_list: list[tuple[int, float]] = []
+                        w_sum = 0.0
                         nm = neigh
+                        u_d = chebyshev_dist(u, CENTER_CELL) if pickup_active else 0
                         while nm:
                             n_lsb = nm & -nm
                             v = n_lsb.bit_length() - 1
-                            new_probs[v] += share
                             nm ^= n_lsb
+                            deg_v = (NEIGHBOR_MASKS[v] & passable).bit_count()
+                            w_v = 1.0 + 0.25 * deg_v
+                            if pickup_active and chebyshev_dist(v, CENTER_CELL) < u_d:
+                                w_v += 0.6
+                            weights_list.append((v, w_v))
+                            w_sum += w_v
+                        inv_w = p_u / w_sum
+                        for v, w_v in weights_list:
+                            new_probs[v] += w_v * inv_w
                 dilated = bitboard_dilate(self.opp_belief_mask) & passable & ~obs.visible_mask
                 if dilated == 0:
                     dilated = passable & ~obs.visible_mask
@@ -195,6 +250,7 @@ class BeliefTracker:
                 self.opp_probs = new_probs
                 self._normalize_probs(self.opp_belief_mask)
 
+        self.opp_model.observe(obs, self.prev_pickup_active)
         self.prev_pickup_active = (obs.bomb_pickup_pos == CENTER_CELL)
         self.turn = obs.turn
         return self.opp_belief_mask, self.remembered_trails
@@ -566,32 +622,59 @@ class IsolationMasterAgent(BaseAgent):
         depth: int,
         contest_pickup: bool,
     ) -> tuple[Action, float]:
-        """Evaluate root simultaneous payoff matrix with depth-`depth` lookahead."""
+        """Evaluate root simultaneous payoff matrix with zero-allocation depth-`depth` lookahead."""
         best_act = my_moves[0]
         best_row_score = -1e18
         root_key = state.state_key()
+        worst_w, vor_scale = self.belief.opp_model.profile()
+        avg_w = 1.0 - worst_w
 
         for my_act in my_moves:
             self._check_time()
             row_vals: list[float] = []
-            worst = 1e18
             for opp_act in opp_moves:
                 self._check_time()
                 nxt = _simulate_simultaneous_step(state, my_player, my_act, opp_act)
                 self._nodes += 1
                 if nxt._winner is not None or depth <= 1:
-                    val = evaluate_isolation_state(nxt, my_player)
+                    val = evaluate_raw_state(
+                        nxt.pos_a,
+                        nxt.pos_b,
+                        nxt.obstacles,
+                        nxt.trails,
+                        nxt.bomb_owner,
+                        nxt.bomb_pickup_active,
+                        nxt.placed_bomb_cell,
+                        nxt.placed_bomb_placed_turn,
+                        nxt.placed_bomb_blast_turn,
+                        nxt.turn,
+                        nxt._winner,
+                        my_player,
+                        vor_scale=vor_scale,
+                    )
                 else:
-                    val = self._alphabeta_sim(nxt, my_player, depth - 1, -1e18, 1e18)
+                    val = self._alphabeta_raw(
+                        nxt.pos_a,
+                        nxt.pos_b,
+                        nxt.obstacles,
+                        nxt.trails,
+                        nxt.bomb_owner,
+                        nxt.bomb_pickup_active,
+                        nxt.placed_bomb_cell,
+                        nxt.placed_bomb_placed_turn,
+                        nxt.placed_bomb_blast_turn,
+                        nxt.turn,
+                        my_player,
+                        depth - 1,
+                        -1e18,
+                        1e18,
+                        vor_scale,
+                    )
                 row_vals.append(val)
-                if val < worst:
-                    worst = val
 
-            row_vals.sort()
             avg = sum(row_vals) / len(row_vals)
-            worst = row_vals[0]
-            # Quantal/Maximin blend: protect against worst-case while rewarding average advantage
-            row_score = 0.65 * worst + 0.35 * avg
+            worst = min(row_vals)
+            row_score = worst_w * worst + avg_w * avg
             if contest_pickup and my_act[1] == CENTER_CELL:
                 row_score += 24.0
             if self.memory._table:
@@ -611,24 +694,65 @@ class IsolationMasterAgent(BaseAgent):
         alpha: float,
         beta: float,
     ) -> float:
-        """Depth-limited simultaneous minimax with TT & move ordering."""
-        self._nodes += 1
-        if (self._nodes & 63) == 0:
-            self._check_time()
-
-        if state._winner is not None or depth <= 0:
-            return evaluate_isolation_state(state, my_player)
-
-        tt_key = (
+        return self._alphabeta_raw(
             state.pos_a,
             state.pos_b,
+            state.obstacles,
             state.trails,
             state.bomb_owner,
             state.bomb_pickup_active,
             state.placed_bomb_cell,
+            state.placed_bomb_placed_turn,
             state.placed_bomb_blast_turn,
+            state.turn,
             my_player,
+            depth,
+            alpha,
+            beta,
+            12.0,
         )
+
+    def _alphabeta_raw(
+        self,
+        pos_a: int,
+        pos_b: int,
+        obstacles: int,
+        trails: int,
+        bomb_owner: int,
+        bomb_pickup: bool,
+        pb_cell: int,
+        pb_placed: int,
+        pb_blast: int,
+        turn: int,
+        my_player: int,
+        depth: int,
+        alpha: float,
+        beta: float,
+        vor_scale: float,
+    ) -> float:
+        """Zero-allocation simultaneous minimax with TT & inline move ordering."""
+        self._nodes += 1
+        if (self._nodes & 63) == 0:
+            self._check_time()
+
+        if depth <= 0:
+            return evaluate_raw_state(
+                pos_a,
+                pos_b,
+                obstacles,
+                trails,
+                bomb_owner,
+                bomb_pickup,
+                pb_cell,
+                pb_placed,
+                pb_blast,
+                turn,
+                None,
+                my_player,
+                vor_scale=vor_scale,
+            )
+
+        tt_key = (pos_a, pos_b, trails, bomb_owner, bomb_pickup, pb_cell, pb_blast, my_player)
         tt_entry = self._tt.get(tt_key)
         if tt_entry is not None and tt_entry[0] >= depth:
             _, flag, val, _ = tt_entry
@@ -641,10 +765,14 @@ class IsolationMasterAgent(BaseAgent):
             if alpha >= beta:
                 return val
 
-        my_pos = state.pos_a if my_player == 1 else state.pos_b
-        opp_pos = state.pos_b if my_player == 1 else state.pos_a
-        my_mask = NEIGHBOR_MASKS[my_pos] & ~state._blocked_for(my_player)
-        opp_mask = NEIGHBOR_MASKS[opp_pos] & ~state._blocked_for(-my_player)
+        pb_mask = (1 << pb_cell) if pb_cell >= 0 else 0
+        blocked_base = obstacles | trails | pb_mask
+        my_pos = pos_a if my_player == 1 else pos_b
+        opp_pos = pos_b if my_player == 1 else pos_a
+
+        nmasks = NEIGHBOR_MASKS
+        my_mask = nmasks[my_pos] & ~(blocked_base | (1 << opp_pos))
+        opp_mask = nmasks[opp_pos] & ~(blocked_base | (1 << my_pos))
 
         if not my_mask and not opp_mask:
             return 0.0
@@ -653,43 +781,101 @@ class IsolationMasterAgent(BaseAgent):
         if not opp_mask:
             return WIN_SCORE * 0.95
 
-        # Fast top-K candidate selection ordered by local degree + centrality
-        blocked_base = state.obstacles | state.trails
-        my_cands: list[int] = []
+        # Inline degree + centrality candidate scoring (avoids lambda dispatch)
+        inv_base = ~blocked_base
+        my_scored: list[tuple[float, int]] = []
         m = my_mask
         while m:
             lsb = m & -m
-            my_cands.append(lsb.bit_length() - 1)
+            c = lsb.bit_length() - 1
             m ^= lsb
-        my_cands.sort(
-            key=lambda c: (NEIGHBOR_MASKS[c] & ~blocked_base).bit_count() * 3 + _CELL_CENTRALITY[c],
-            reverse=True,
-        )
+            my_scored.append(((nmasks[c] & inv_base).bit_count() * 3.0 + _CELL_CENTRALITY[c], c))
+        my_scored.sort(reverse=True)
 
-        opp_cands: list[int] = []
+        opp_scored: list[tuple[float, int]] = []
         om = opp_mask
         while om:
             lsb = om & -om
-            opp_cands.append(lsb.bit_length() - 1)
+            c = lsb.bit_length() - 1
             om ^= lsb
-        opp_cands.sort(
-            key=lambda c: (NEIGHBOR_MASKS[c] & ~blocked_base).bit_count() * 3 + _CELL_CENTRALITY[c],
-            reverse=True,
-        )
+            opp_scored.append(((nmasks[c] & inv_base).bit_count() * 3.0 + _CELL_CENTRALITY[c], c))
+        opp_scored.sort(reverse=True)
 
-        # Cap branching cleanly in deeper plies
         my_limit = 6 if depth >= 2 else 8
         opp_limit = 5 if depth >= 2 else 6
 
         alpha_orig = alpha
         best_val = -1e18
-        best_move = my_cands[0]
+        best_move = my_scored[0][1]
+        next_turn = turn + 1
 
-        for mc in my_cands[:my_limit]:
+        for _, mc in my_scored[:my_limit]:
             worst_opp = 1e18
-            for oc in opp_cands[:opp_limit]:
-                nxt = _simulate_simultaneous_step(state, my_player, ("move", mc), ("move", oc))
-                v = self._alphabeta_sim(nxt, my_player, depth - 1, alpha, beta)
+            for _, oc in opp_scored[:opp_limit]:
+                # Inline simultaneous step
+                n_pos_a = pos_a
+                n_pos_b = pos_b
+                n_trails = trails
+                n_owner = bomb_owner
+                n_pickup = bomb_pickup
+                n_pb_cell = pb_cell
+                n_pb_placed = pb_placed
+                n_pb_blast = pb_blast
+                n_winner: Optional[int] = None
+
+                va, vb = (mc, oc) if my_player == 1 else (oc, mc)
+                if va == vb:
+                    n_trails |= 1 << va
+                    if n_pickup and va == CENTER_CELL:
+                        n_pickup = False
+                else:
+                    n_trails |= (1 << pos_a) | (1 << pos_b)
+                    n_pos_a = va
+                    n_pos_b = vb
+                    if n_pickup:
+                        if n_pos_a == CENTER_CELL:
+                            n_pickup = False
+                            n_owner = 1
+                        elif n_pos_b == CENTER_CELL:
+                            n_pickup = False
+                            n_owner = -1
+
+                if n_pb_cell >= 0 and n_pb_blast >= 0 and turn == n_pb_blast:
+                    bmask = BLAST_MASKS[n_pb_cell]
+                    n_trails &= ~bmask
+                    a_hit = bool(bmask & (1 << n_pos_a))
+                    b_hit = bool(bmask & (1 << n_pos_b))
+                    n_pb_cell = -1
+                    n_pb_placed = -1
+                    n_pb_blast = -1
+                    if a_hit and b_hit:
+                        n_winner = 0
+                    elif a_hit:
+                        n_winner = -1
+                    elif b_hit:
+                        n_winner = 1
+
+                if n_winner is not None:
+                    v = WIN_SCORE if n_winner == my_player else (-WIN_SCORE if n_winner == -my_player else 0.0)
+                else:
+                    v = self._alphabeta_raw(
+                        n_pos_a,
+                        n_pos_b,
+                        obstacles,
+                        n_trails,
+                        n_owner,
+                        n_pickup,
+                        n_pb_cell,
+                        n_pb_placed,
+                        n_pb_blast,
+                        next_turn,
+                        my_player,
+                        depth - 1,
+                        alpha,
+                        beta,
+                        vor_scale,
+                    )
+
                 if v < worst_opp:
                     worst_opp = v
                 if worst_opp <= alpha:
