@@ -27,6 +27,7 @@ from agentwars.games.isolation_arena import (
 )
 from agentwars.games.isolation_eval import (
     _CELL_CENTRALITY,
+    _VOR_CACHE,
     WIN_SCORE,
     evaluate_isolation_state,
     evaluate_raw_state,
@@ -707,9 +708,13 @@ class IsolationMasterAgent(BaseAgent):
         hist[aid] = min(1_000_000, hist[aid] + depth * depth)
 
     def _solve_chamber_exact(self, start: int, component: int) -> int:
-        cells = [i for i in range(81) if component & (1 << i)]
-        if len(cells) > 28 or start not in cells:
+        res_key = (component, start, -1)
+        cached_res = self._chamber_cache.get(res_key)
+        if cached_res is not None:
+            return cached_res
+        if component.bit_count() > 20 or not (component & (1 << start)):
             return 0
+        cells = [i for i in range(81) if component & (1 << i)]
         index = {cell: i for i, cell in enumerate(cells)}
         adj = [0] * len(cells)
         for i, cell in enumerate(cells):
@@ -719,13 +724,19 @@ class IsolationMasterAgent(BaseAgent):
                 adj[i] |= 1 << index[bit.bit_length() - 1]
                 m ^= bit
         full = (1 << len(cells)) - 1
+        start_nodes = self._chamber_nodes
+        aborted = False
 
         def visit(at: int, seen: int) -> int:
+            nonlocal aborted
             key = (component, at, seen)
             cached = self._chamber_cache.get(key)
             if cached is not None:
                 return cached
             self._chamber_nodes += 1
+            if (self._chamber_nodes - start_nodes) > 4000:
+                aborted = True
+                return 1
             if (self._chamber_nodes & 127) == 0:
                 self._check_time()
             if seen == full:
@@ -736,12 +747,17 @@ class IsolationMasterAgent(BaseAgent):
                 bit = opts & -opts
                 opts ^= bit
                 best = max(best, 1 + visit(bit.bit_length() - 1, seen | bit))
-                if best == len(cells):
+                if aborted or best == len(cells):
                     break
-            self._chamber_cache[key] = best
+            if not aborted:
+                self._chamber_cache[key] = best
             return best
 
-        return visit(index[start], 1 << index[start])
+        ans = visit(index[start], 1 << index[start])
+        if aborted:
+            return 0
+        self._chamber_cache[res_key] = ans
+        return ans
 
     def _exact_disconnected_score(
         self, pos_a: int, pos_b: int, obstacles: int, trails: int,
@@ -761,10 +777,12 @@ class IsolationMasterAgent(BaseAgent):
             if NEIGHBOR_MASKS[bit.bit_length() - 1] & cb:
                 return None
             m ^= bit
-        if ca.bit_count() > 28 or cb.bit_count() > 28:
+        if ca.bit_count() > 20 or cb.bit_count() > 20:
             return None
         a_len = self._solve_chamber_exact(pos_a, ca)
         b_len = self._solve_chamber_exact(pos_b, cb)
+        if a_len <= 0 or b_len <= 0:
+            return None
         diff = a_len - b_len if player == 1 else b_len - a_len
         return WIN_SCORE * 0.95 + diff if diff > 0 else (-WIN_SCORE * 0.95 + diff if diff < 0 else 0.0)
 
@@ -1077,57 +1095,85 @@ class IsolationMasterAgent(BaseAgent):
 
         for my_act in my_moves:
             self._check_time()
-            row_vals: list[float] = []
-            for opp_act in opp_moves:
+            row_sum = 0.0
+            row_worst = 1e18
+            n_opp = len(opp_moves)
+            aborted = False
+            next_turn = state.turn + 1
+            for opp_idx, opp_act in enumerate(opp_moves):
                 self._check_time()
-                nxt = _simulate_simultaneous_step(state, my_player, my_act, opp_act)
+                (
+                    na, nb, ntr, nbo, nbp, npb_c, npb_o, npb_p, npb_b, nw
+                ) = self._step_raw(
+                    state.pos_a,
+                    state.pos_b,
+                    state.obstacles,
+                    state.trails,
+                    state.bomb_owner,
+                    state.bomb_pickup_active,
+                    state.placed_bomb_cell,
+                    state.placed_bomb_owner,
+                    state.placed_bomb_placed_turn,
+                    state.placed_bomb_blast_turn,
+                    state.turn,
+                    my_player,
+                    my_act,
+                    opp_act,
+                )
                 self._nodes += 1
-                if nxt._winner is not None or depth <= 1:
+                if nw is not None or depth <= 1:
                     val = evaluate_raw_state(
-                        nxt.pos_a,
-                        nxt.pos_b,
-                        nxt.obstacles,
-                        nxt.trails,
-                        nxt.bomb_owner,
-                        nxt.bomb_pickup_active,
-                        nxt.placed_bomb_cell,
-                        nxt.placed_bomb_placed_turn,
-                        nxt.placed_bomb_blast_turn,
-                        nxt.turn,
-                        nxt._winner,
+                        na,
+                        nb,
+                        state.obstacles,
+                        ntr,
+                        nbo,
+                        nbp,
+                        npb_c,
+                        npb_p,
+                        npb_b,
+                        next_turn,
+                        nw,
                         my_player,
                         vor_scale=vor_scale,
                     )
                 else:
                     val = self._alphabeta_raw(
-                        nxt.pos_a,
-                        nxt.pos_b,
-                        nxt.obstacles,
-                        nxt.trails,
-                        nxt.bomb_owner,
-                        nxt.bomb_pickup_active,
-                        nxt.placed_bomb_cell,
-                        nxt.placed_bomb_owner,
-                        nxt.placed_bomb_placed_turn,
-                        nxt.placed_bomb_blast_turn,
-                        nxt.turn,
+                        na,
+                        nb,
+                        state.obstacles,
+                        ntr,
+                        nbo,
+                        nbp,
+                        npb_c,
+                        npb_o,
+                        npb_p,
+                        npb_b,
+                        next_turn,
                         my_player,
                         depth - 1,
                         alpha,
                         beta,
                         vor_scale,
                         self._zobrist_raw(
-                            nxt.pos_a, nxt.pos_b, nxt.obstacles, nxt.trails,
-                            nxt.bomb_owner, nxt.bomb_pickup_active,
-                            nxt.placed_bomb_cell, nxt.placed_bomb_owner,
-                            nxt.placed_bomb_placed_turn, nxt.placed_bomb_blast_turn,
-                            nxt.turn, my_player,
+                            na, nb, state.obstacles, ntr, nbo, nbp,
+                            npb_c, npb_o, npb_p, npb_b, next_turn, my_player,
                         ),
                     )
-                row_vals.append(val)
+                row_sum += val
+                if val < row_worst:
+                    row_worst = val
+                rem = n_opp - opp_idx - 1
+                if rem > 0 and row_worst <= -WIN_SCORE * 0.5:
+                    opt_avg = (row_sum + rem * WIN_SCORE) / n_opp
+                    if worst_w * row_worst + avg_w * opt_avg < best_row_score:
+                        aborted = True
+                        break
 
-            avg = sum(row_vals) / len(row_vals)
-            worst = min(row_vals)
+            if aborted:
+                continue
+            avg = row_sum / n_opp
+            worst = row_worst
             row_score = worst_w * worst + avg_w * avg
             if contest_pickup and my_act[1] == CENTER_CELL:
                 row_score += 24.0
@@ -1167,61 +1213,91 @@ class IsolationMasterAgent(BaseAgent):
         self, state: IsolationArenaState, my_player: int, my_moves: list[Action],
         hypotheses: list[tuple[int, float]], depth: int, contest_pickup: bool,
     ) -> tuple[Action, float]:
-        ranked = [(max(0.0, weight), cell) for cell, weight in hypotheses[:6]]
+        ranked_all = [(max(0.0, weight), cell) for cell, weight in hypotheses[:6]]
+        ranked = ranked_all[:4] if depth == 1 else (ranked_all[:3] if depth == 2 else ranked_all[:2])
         total_weight = sum(weight for weight, _ in ranked) or 1.0
+        opp_limit = 8 if depth <= 1 else 6
+        next_turn = state.turn + 1
+        my_pos = state.pos_a if my_player == 1 else state.pos_b
         best_action, best_score = my_moves[0], -1e18
+
         for my_action in my_moves:
             self._check_time()
             weighted, hidden_worst = 0.0, 1e18
+            rem_weight = total_weight
+            aborted = False
             for weight, hidden_pos in ranked:
                 pos_a = state.pos_a if my_player == 1 else hidden_pos
                 pos_b = hidden_pos if my_player == 1 else state.pos_b
-                hstate = IsolationArenaState(
-                    turn=state.turn, pos_a=pos_a, pos_b=pos_b, obstacles=state.obstacles,
-                    trails=state.trails, bomb_owner=state.bomb_owner,
-                    bomb_pickup_active=state.bomb_pickup_active,
-                    placed_bomb_cell=state.placed_bomb_cell,
-                    placed_bomb_owner=state.placed_bomb_owner,
-                    placed_bomb_placed_turn=state.placed_bomb_placed_turn,
-                    placed_bomb_blast_turn=state.placed_bomb_blast_turn,
-                    player=my_player, winner=None, my_player=my_player,
+                opp_acts = self._select_simultaneous_actions(
+                    hidden_pos,
+                    my_pos,
+                    state.obstacles,
+                    state.trails,
+                    state.bomb_owner,
+                    state.bomb_pickup_active,
+                    state.placed_bomb_cell,
+                    -my_player,
+                    opp_limit,
+                    depth <= 1,
                 )
-                opp_pos = pos_b if my_player == 1 else pos_a
-                opp_mask = NEIGHBOR_MASKS[opp_pos] & ~hstate._blocked_for(-my_player)
-                vals = []
-                while opp_mask:
+                val_sum = 0.0
+                val_min = 1e18
+                n_opp = len(opp_acts)
+                for opp_act in opp_acts:
                     self._check_time()
-                    bit = opp_mask & -opp_mask
-                    opp_mask ^= bit
-                    opp_act = ("move", bit.bit_length() - 1)
-                    child = _simulate_simultaneous_step(hstate, my_player, my_action, opp_act)
+                    (
+                        na, nb, ntr, nbo, nbp, npb_c, npb_o, npb_p, npb_b, nw
+                    ) = self._step_raw(
+                        pos_a,
+                        pos_b,
+                        state.obstacles,
+                        state.trails,
+                        state.bomb_owner,
+                        state.bomb_pickup_active,
+                        state.placed_bomb_cell,
+                        state.placed_bomb_owner,
+                        state.placed_bomb_placed_turn,
+                        state.placed_bomb_blast_turn,
+                        state.turn,
+                        my_player,
+                        my_action,
+                        opp_act,
+                    )
                     self._nodes += 1
-                    if child._winner is not None or depth <= 1:
+                    if nw is not None or depth <= 1:
                         value = evaluate_raw_state(
-                            child.pos_a, child.pos_b, child.obstacles, child.trails,
-                            child.bomb_owner, child.bomb_pickup_active, child.placed_bomb_cell,
-                            child.placed_bomb_placed_turn, child.placed_bomb_blast_turn,
-                            child.turn, child._winner, my_player, vor_scale=10.0,
+                            na, nb, state.obstacles, ntr, nbo, nbp,
+                            npb_c, npb_p, npb_b, next_turn, nw, my_player, vor_scale=10.0,
                         )
                     else:
                         child_hash = self._zobrist_raw(
-                            child.pos_a, child.pos_b, child.obstacles, child.trails,
-                            child.bomb_owner, child.bomb_pickup_active, child.placed_bomb_cell,
-                            child.placed_bomb_owner, child.placed_bomb_placed_turn,
-                            child.placed_bomb_blast_turn, child.turn, my_player,
+                            na, nb, state.obstacles, ntr, nbo, nbp,
+                            npb_c, npb_o, npb_p, npb_b, next_turn, my_player,
                         )
                         value = self._alphabeta_raw(
-                            child.pos_a, child.pos_b, child.obstacles, child.trails,
-                            child.bomb_owner, child.bomb_pickup_active, child.placed_bomb_cell,
-                            child.placed_bomb_owner, child.placed_bomb_placed_turn,
-                            child.placed_bomb_blast_turn, child.turn, my_player,
+                            na, nb, state.obstacles, ntr, nbo, nbp,
+                            npb_c, npb_o, npb_p, npb_b, next_turn, my_player,
                             depth - 1, -1e18, 1e18, 10.0, child_hash,
                         )
-                    vals.append(value)
-                hypo_value = min(vals) * 0.65 + sum(vals) / len(vals) * 0.35 if vals else WIN_SCORE * 0.9
+                    val_sum += value
+                    if value < val_min:
+                        val_min = value
+                hypo_value = val_min * 0.65 + (val_sum / n_opp) * 0.35 if n_opp else WIN_SCORE * 0.9
                 weighted += weight * hypo_value
-                hidden_worst = min(hidden_worst, hypo_value)
-            score = hidden_worst * 0.65 + weighted / total_weight * 0.35
+                rem_weight -= weight
+                if hypo_value < hidden_worst:
+                    hidden_worst = hypo_value
+                if hidden_worst <= -WIN_SCORE * 0.5:
+                    opt_score = hidden_worst * 0.65 + ((weighted + rem_weight * WIN_SCORE) / total_weight) * 0.35
+                    if contest_pickup and my_action[1] == CENTER_CELL:
+                        opt_score += 24.0
+                    if opt_score < best_score:
+                        aborted = True
+                        break
+            if aborted:
+                continue
+            score = hidden_worst * 0.65 + (weighted / total_weight) * 0.35
             if contest_pickup and my_action[1] == CENTER_CELL:
                 score += 24.0
             if score > best_score:
@@ -1281,7 +1357,7 @@ class IsolationMasterAgent(BaseAgent):
             elif chebyshev_dist(pos, other_pos) <= 3 or (nmasks[pos] & ~(blocked_base | (1 << other_pos))).bit_count() <= 2:
                 bomb_acts = [("bomb", 2), ("bomb", 3)]
 
-        must_keep: list[Action] = list(bomb_acts)
+        tactical_moves: list[Action] = []
         mobility: list[tuple[float, Action]] = []
         inv_base = ~blocked_base
         bmask = BLAST_MASKS[pb_cell] if pb_cell >= 0 else 0
@@ -1298,18 +1374,18 @@ class IsolationMasterAgent(BaseAgent):
             crosses_blast = pb_cell >= 0 and (bool(bmask & (1 << c)) != in_blast)
             traps_other = (nmasks[other_pos] & ~(blocked_base | (1 << pos) | (1 << c))) == 0
             if is_pickup or crosses_blast or traps_other or my_exits <= 1:
-                must_keep.append(act)
+                tactical_moves.append(act)
             else:
                 score = (nmasks[c] & inv_base).bit_count() * 3.0 + _CELL_CENTRALITY[c]
                 mobility.append((score, act))
 
-        if full_matrix or len(must_keep) + len(mobility) <= limit:
+        if full_matrix or len(tactical_moves) + len(bomb_acts) + len(mobility) <= limit:
             mobility.sort(key=lambda x: x[0], reverse=True)
-            return [a for _, a in mobility] + must_keep
+            return tactical_moves + [a for _, a in mobility] + bomb_acts
 
         mobility.sort(key=lambda x: x[0], reverse=True)
-        rem = max(1, limit - len(must_keep))
-        return [a for _, a in mobility[:rem]] + must_keep
+        rem = max(1, limit - len(tactical_moves) - len(bomb_acts))
+        return tactical_moves + [a for _, a in mobility[:rem]] + bomb_acts
 
     @staticmethod
     def _step_raw(
@@ -1427,13 +1503,7 @@ class IsolationMasterAgent(BaseAgent):
             )
 
         if depth <= 0:
-            exact = self._exact_disconnected_score(
-                pos_a, pos_b, obstacles, trails, bomb_owner, bomb_pickup,
-                pb_cell, pb_owner, pb_placed, pb_blast, my_player,
-            )
-            if exact is not None:
-                return exact
-            return evaluate_raw_state(
+            val = evaluate_raw_state(
                 pos_a,
                 pos_b,
                 obstacles,
@@ -1448,6 +1518,17 @@ class IsolationMasterAgent(BaseAgent):
                 my_player,
                 vor_scale=vor_scale,
             )
+            if not bomb_owner and not bomb_pickup and pb_cell < 0 and pb_blast < 0:
+                pass_all = (ALL_CELLS_MASK & ~(obstacles | trails)) | (1 << pos_a) | (1 << pos_b)
+                c = _VOR_CACHE.get((pos_a, pos_b, pass_all) if pos_a < pos_b else (pos_b, pos_a, pass_all))
+                if c is not None and not c[4] and c[2] <= 20 and c[3] <= 20:
+                    exact = self._exact_disconnected_score(
+                        pos_a, pos_b, obstacles, trails, bomb_owner, bomb_pickup,
+                        pb_cell, pb_owner, pb_placed, pb_blast, my_player,
+                    )
+                    if exact is not None:
+                        return exact
+            return val
 
         tt_key = zkey
         tt_entry = self._tt.get(tt_key)
@@ -1485,13 +1566,13 @@ class IsolationMasterAgent(BaseAgent):
         my_actions = self._select_simultaneous_actions(
             my_pos, opp_pos, obstacles, trails, bomb_owner, bomb_pickup, pb_cell, my_player, my_limit, full_matrix
         )
-        if tt_best is not None and tt_best in my_actions:
-            my_actions.remove(tt_best)
-            my_actions.insert(0, tt_best)
         opp_actions = self._select_simultaneous_actions(
             opp_pos, my_pos, obstacles, trails, bomb_owner, bomb_pickup, pb_cell, -my_player, opp_limit, full_matrix
         )
         self._order_actions(my_actions, depth, my_player)
+        if tt_best is not None and tt_best in my_actions:
+            my_actions.remove(tt_best)
+            my_actions.insert(0, tt_best)
         self._order_actions(opp_actions, depth, -my_player)
 
         alpha_orig = alpha
@@ -1543,7 +1624,7 @@ class IsolationMasterAgent(BaseAgent):
                         my_player,
                         depth - 1,
                     )
-                    if searched_opp and worst_opp < 1e17:
+                    if depth > 1 and searched_opp and worst_opp < 1e17:
                         scout = self._alphabeta_raw(
                             *child_args, max(alpha, worst_opp - 1e-4), worst_opp, vor_scale, child_key
                         )
