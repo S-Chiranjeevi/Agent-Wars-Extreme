@@ -174,15 +174,24 @@ class BeliefTracker:
 
     def __init__(self) -> None:
         self.opp_model = IsolationOpponentModel()
+        self._zeros: list[float] = [0.0] * 81
+        self._next_probs: list[float] = [0.0] * 81
+        self._v_buf: list[int] = [0] * 8
+        self._w_buf: list[float] = [0.0] * 8
+        self._fwd: list[int] = [0] * 6
+        self._bwd: list[int] = [0] * 6
         self.reset()
 
     def reset(self) -> None:
         self.turn: int = 0
         self.remembered_trails: int = 0
+        self.trail_probability: list[float] = [0.0] * 81
         self.opp_belief_mask: int = 0
         self.opp_probs: list[float] = [0.0] * 81
+        self._next_probs[0:81] = self._zeros
         self.last_seen_opp_pos: Optional[int] = None
         self.last_seen_turn: int = 0
+        self.hidden_turns: int = 0
         self.opp_has_bomb: bool = False
         self.prev_pickup_active: bool = False
         self.last_placed_bomb_cell: Optional[int] = None
@@ -190,21 +199,54 @@ class BeliefTracker:
 
     def _normalize_probs(self, mask: int) -> None:
         total = 0.0
-        for idx in range(81):
-            if mask & (1 << idx):
-                total += self.opp_probs[idx]
-            else:
-                self.opp_probs[idx] = 0.0
+        m = mask
+        while m:
+            lsb = m & -m
+            total += self.opp_probs[lsb.bit_length() - 1]
+            m ^= lsb
         if total > 0.0:
             inv = 1.0 / total
-            for idx in range(81):
-                if self.opp_probs[idx] > 0.0:
-                    self.opp_probs[idx] *= inv
+            m = mask
+            while m:
+                lsb = m & -m
+                idx = lsb.bit_length() - 1
+                self.opp_probs[idx] *= inv
+                m ^= lsb
         elif mask:
-            cnt = mask.bit_count()
-            u = 1.0 / cnt
-            for idx in range(81):
-                self.opp_probs[idx] = u if (mask & (1 << idx)) else 0.0
+            u = 1.0 / mask.bit_count()
+            m = mask
+            while m:
+                lsb = m & -m
+                self.opp_probs[lsb.bit_length() - 1] = u
+                m ^= lsb
+
+    def sample_stratified_particles(
+        self, k: int = 8, rng: Optional[random.Random] = None
+    ) -> list[int]:
+        """Zero-allocation systematic stratified resampling of `k` opponent particles."""
+        if k <= 0 or self.opp_belief_mask == 0:
+            return []
+        if self.last_seen_opp_pos is not None and self.last_seen_turn == self.turn:
+            return [self.last_seen_opp_pos]
+        step = 1.0 / k
+        u0 = (rng.random() if rng is not None else 0.5) * step
+        out: list[int] = []
+        cdf = 0.0
+        target = u0
+        m = self.opp_belief_mask
+        last_idx = 0
+        while m and len(out) < k:
+            lsb = m & -m
+            idx = lsb.bit_length() - 1
+            last_idx = idx
+            m ^= lsb
+            cdf += self.opp_probs[idx]
+            while cdf >= target and len(out) < k:
+                out.append(idx)
+                target += step
+        while len(out) < k:
+            out.append(last_idx)
+        return out
 
     def top_k_opponent_cells(self, k: int = 3) -> list[tuple[int, float]]:
         """Return up to `k` highest-probability (cell, weight) opponent hypotheses."""
@@ -237,16 +279,34 @@ class BeliefTracker:
         """Update belief state from current observation; return (opp_belief_mask, known_trails)."""
         # 1. Detect bomb blast clearing trails
         if self.last_placed_bomb_cell is not None and obs.placed_bomb_cell is None:
-            self.remembered_trails &= ~BLAST_MASKS[self.last_placed_bomb_cell]
+            blast = BLAST_MASKS[self.last_placed_bomb_cell]
+            self.remembered_trails &= ~blast
+            m = blast
+            while m:
+                lsb = m & -m
+                self.trail_probability[lsb.bit_length() - 1] = 0.0
+                m ^= lsb
             self.last_placed_bomb_cell = None
         if obs.placed_bomb_cell is not None:
             self.last_placed_bomb_cell = obs.placed_bomb_cell
 
         if obs.bomb_pickup_pos == CENTER_CELL:
             self.remembered_trails &= ~(1 << CENTER_CELL)
+            self.trail_probability[CENTER_CELL] = 0.0
 
         # 2. Merge currently visible 5x5 trails
         self.remembered_trails = (self.remembered_trails & ~obs.visible_mask) | obs.visible_trails
+        cleared_vis = obs.visible_mask & ~obs.visible_trails
+        m = cleared_vis
+        while m:
+            lsb = m & -m
+            self.trail_probability[lsb.bit_length() - 1] = 0.0
+            m ^= lsb
+        m = obs.visible_trails
+        while m:
+            lsb = m & -m
+            self.trail_probability[lsb.bit_length() - 1] = 1.0
+            m ^= lsb
 
         passable = ALL_CELLS_MASK & ~(obs.obstacles | self.remembered_trails | (1 << obs.my_pos))
         if obs.placed_bomb_cell is not None:
@@ -256,8 +316,7 @@ class BeliefTracker:
         opp_picked_bomb_prev = (
             self.prev_pickup_active
             and obs.bomb_pickup_pos is None
-            and not obs.i_have_bomb
-            and not (obs.visible_trails & (1 << CENTER_CELL))
+            and obs.bomb_owner == -obs.my_player
             and obs.placed_bomb_cell is None
         )
         if opp_picked_bomb_prev:
@@ -272,34 +331,71 @@ class BeliefTracker:
             self.opp_has_bomb = False
 
         if obs.opp_pos is not None:
+            # Exact inverse-path trail reconstruction when opponent reappears after 1..4 hidden turns
+            k = obs.turn - self.last_seen_turn
+            if self.last_seen_opp_pos is not None and 2 <= k <= 5 and self.hidden_turns >= 1:
+                recon_passable = ALL_CELLS_MASK & ~(obs.obstacles | self.remembered_trails)
+                self._fwd[0] = 1 << self.last_seen_opp_pos
+                for step in range(1, k + 1):
+                    self._fwd[step] = bitboard_dilate(self._fwd[step - 1]) & recon_passable
+                self._bwd[k] = 1 << obs.opp_pos
+                for step in range(k - 1, -1, -1):
+                    self._bwd[step] = bitboard_dilate(self._bwd[step + 1]) & recon_passable
+
+                # Origin square was definitely vacated as a trail
+                self.remembered_trails |= 1 << self.last_seen_opp_pos
+                self.trail_probability[self.last_seen_opp_pos] = 1.0
+                for step in range(1, k):
+                    layer = self._fwd[step] & self._bwd[step]
+                    if not layer:
+                        continue
+                    cnt = layer.bit_count()
+                    if cnt == 1:
+                        self.remembered_trails |= layer
+                        self.trail_probability[layer.bit_length() - 1] = 1.0
+                    else:
+                        boost = min(0.95, 1.0 / cnt)
+                        lm = layer
+                        while lm:
+                            lsb = lm & -lm
+                            sq = lsb.bit_length() - 1
+                            if boost > self.trail_probability[sq]:
+                                self.trail_probability[sq] = boost
+                            lm ^= lsb
+                passable &= ~self.remembered_trails
+
             self.opp_belief_mask = 1 << obs.opp_pos
-            self.opp_probs = [0.0] * 81
+            self.opp_probs[0:81] = self._zeros
             self.opp_probs[obs.opp_pos] = 1.0
             self.last_seen_opp_pos = obs.opp_pos
             self.last_seen_turn = obs.turn
+            self.hidden_turns = 0
             if obs.turn > 1 and obs.opp_pos == CENTER_CELL and self.prev_pickup_active:
                 self.opp_has_bomb = True
         elif obs.turn <= 1 or self.opp_belief_mask == 0:
             self.opp_belief_mask = 1 << obs.opp_start_pos
-            self.opp_probs = [0.0] * 81
+            self.opp_probs[0:81] = self._zeros
             self.opp_probs[obs.opp_start_pos] = 1.0
+            self.hidden_turns = 0
         else:
+            self.hidden_turns += 1
             if opp_placed_bomb_prev and obs.placed_bomb_cell is not None:
-                # Opponent stayed at placed_bomb_cell last turn, so now is 1 step away
-                new_mask = NEIGHBOR_MASKS[obs.placed_bomb_cell] & passable & ~obs.visible_mask
-                self.opp_belief_mask = new_mask or (passable & ~obs.visible_mask)
-                self.opp_probs = [0.0] * 81
-                self._normalize_probs(self.opp_belief_mask)
+                # Opponent stayed at placed_bomb_cell last turn, so is at placed_bomb_cell now
+                self.opp_belief_mask = 1 << obs.placed_bomb_cell
+                self.opp_probs[0:81] = self._zeros
+                self.opp_probs[obs.placed_bomb_cell] = 1.0
             elif opp_picked_bomb_prev:
-                # Opponent stepped onto CENTER_CELL last turn, so now is 1 step away
-                new_mask = NEIGHBOR_MASKS[CENTER_CELL] & passable & ~obs.visible_mask
+                # Opponent stepped onto CENTER_CELL last turn, so is at CENTER_CELL now
+                new_mask = (1 << CENTER_CELL) & passable & ~obs.visible_mask
                 self.opp_belief_mask = new_mask or (passable & ~obs.visible_mask)
-                self.opp_probs = [0.0] * 81
+                self.opp_probs[0:81] = self._zeros
                 self._normalize_probs(self.opp_belief_mask)
             else:
-                # Propagate Swarm-weighted probability mass across 8-neighbors
-                new_probs = [0.0] * 81
+                # Zero-allocation behavioral transition priors conditioned on ~obs.visible_mask
+                next_probs = self._next_probs
+                next_probs[0:81] = self._zeros
                 pickup_active = obs.bomb_pickup_pos == CENTER_CELL
+                cond_mask = passable & ~obs.visible_mask
                 m = self.opp_belief_mask
                 while m:
                     lsb = m & -m
@@ -308,30 +404,38 @@ class BeliefTracker:
                     p_u = self.opp_probs[u]
                     if p_u <= 0.0:
                         continue
-                    neigh = NEIGHBOR_MASKS[u] & passable
-                    if neigh:
-                        weights_list: list[tuple[int, float]] = []
-                        w_sum = 0.0
-                        nm = neigh
-                        u_d = chebyshev_dist(u, CENTER_CELL) if pickup_active else 0
-                        while nm:
-                            n_lsb = nm & -nm
-                            v = n_lsb.bit_length() - 1
-                            nm ^= n_lsb
-                            deg_v = (NEIGHBOR_MASKS[v] & passable).bit_count()
-                            w_v = 1.0 + 0.25 * deg_v
-                            if pickup_active and chebyshev_dist(v, CENTER_CELL) < u_d:
-                                w_v += 0.6
-                            weights_list.append((v, w_v))
-                            w_sum += w_v
+                    neigh = NEIGHBOR_MASKS[u] & cond_mask
+                    if not neigh:
+                        continue
+                    n_cnt = 0
+                    w_sum = 0.0
+                    nm = neigh
+                    u_d = chebyshev_dist(u, CENTER_CELL) if pickup_active else 0
+                    while nm:
+                        n_lsb = nm & -nm
+                        v = n_lsb.bit_length() - 1
+                        nm ^= n_lsb
+                        deg_v = (NEIGHBOR_MASKS[v] & passable).bit_count()
+                        trail_pen = 1.0 - 0.6 * self.trail_probability[v]
+                        if trail_pen < 0.25:
+                            trail_pen = 0.25
+                        w_v = (1.0 + 0.30 * deg_v) * trail_pen
+                        if pickup_active and chebyshev_dist(v, CENTER_CELL) < u_d:
+                            w_v += 0.85
+                        self._v_buf[n_cnt] = v
+                        self._w_buf[n_cnt] = w_v
+                        w_sum += w_v
+                        n_cnt += 1
+                    if w_sum > 0.0:
                         inv_w = p_u / w_sum
-                        for v, w_v in weights_list:
-                            new_probs[v] += w_v * inv_w
-                dilated = bitboard_dilate(self.opp_belief_mask) & passable & ~obs.visible_mask
+                        for i in range(n_cnt):
+                            next_probs[self._v_buf[i]] += self._w_buf[i] * inv_w
+
+                dilated = bitboard_dilate(self.opp_belief_mask) & cond_mask
                 if dilated == 0:
-                    dilated = passable & ~obs.visible_mask
+                    dilated = cond_mask
                 self.opp_belief_mask = dilated
-                self.opp_probs = new_probs
+                self.opp_probs, self._next_probs = next_probs, self.opp_probs
                 self._normalize_probs(self.opp_belief_mask)
 
         self.opp_model.observe(obs, self.prev_pickup_active)
